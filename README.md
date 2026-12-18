@@ -1,9 +1,8 @@
 # zdu
 
 [![CI](https://github.com/mjgil-zig/zdu/actions/workflows/ci.yaml/badge.svg)](https://github.com/mjgil-zig/zdu/actions/workflows/ci.yaml)
-[![Coverage](https://img.shields.io/badge/coverage-82.5%25-brightgreen)](ARCHITECTURE.md#testing)
 
-A fast, low-memory disk usage analyzer with an interactive TUI and a scriptable CLI.
+A low-memory disk usage analyzer with an interactive TUI and a scriptable CLI.
 
 ## Installation
 
@@ -13,24 +12,24 @@ A fast, low-memory disk usage analyzer with an interactive TUI and a scriptable 
 curl -fsSL https://mjgil.com/zdu/install.sh | bash
 ```
 
+The default install directory is `~/.local/bin`. Use `bash -s -- --no-modify-path`
+in the install command to leave shell startup files alone.
+
 ### Windows
 
 ```powershell
 irm https://mjgil.com/zdu/install.ps1 | iex
 ```
 
-The Windows installer downloads the native `zdu-<arch>-windows.zip` release asset, verifies its SHA-256 checksum, installs `zdu.exe`, and adds the install directory to the user PATH unless `-NoModifyPath` is passed.
+The default install directory is `%LOCALAPPDATA%\Programs\zdu\bin`. The
+installer adds the chosen directory to the user PATH. To skip the PATH change,
+run the standalone [`install.ps1`](install.ps1) with `-NoModifyPath`.
 
 [GitHub Releases](https://github.com/mjgil-zig/zdu/releases/latest) also provides
 archives and SHA-256 checksums for x86-64 and ARM64 on Windows, Linux, and macOS.
 The installers verify the archive before replacing an existing executable.
 
 ## Performance
-
-### Speed (fast)
-| Variant | Command | Real (s) | User (s) | Sys (s) |
-|---|---|---:|---:|---:|
-| **zdu** | `zdu --no-tui "/home/user/git"` | **1.15** | **0.88** | **0.28** |
 
 ### Memory Usage
 
@@ -45,7 +44,9 @@ build, measured using `/usr/bin/time -lp`.
 | 1,000,000 empty files | 1.75 MiB |
 | 32,000 top-level directories with a warm serial cache (`--cache-ttl 600`) | 1.84 MiB |
 
-The TUI keeps the visible directory entries for the current directory. During the initial loading scan it fills those entries in place; it no longer keeps a separate pending-entry list or a second finalized-entry list.
+The TUI keeps the entries for the current directory and its parent views in
+the navigation history. The default serial TUI fills directory totals in place
+as the initial scan progresses.
 
 ## CLI Reference
 
@@ -66,6 +67,15 @@ Options:
   --jobs, -j <n>          Number of parallel workers (implies --parallel)
   --bench                 Run benchmark and exit
 ```
+
+`--max-depth` and `--show-hidden` apply to plain `--no-tui` scans. With a positive
+`--cache-ttl`, `--refresh-cache`, or `--parallel` (including `--jobs`), headless
+scans traverse the full tree and include hidden entries.
+
+In JSON output, `total_size` is in bytes. Depending on the build and available
+filesystem metadata, file sizes come from allocated blocks or apparent file
+lengths. `total_dirs` counts directories below the root in a plain scan. Cached
+and parallel summaries count the root as well.
 
 ### Examples
 
@@ -101,68 +111,37 @@ zdu --no-tui --max-depth 2 /home/user/git
 zdu --no-tui --show-hidden /home/user/git
 ```
 
-**Show per-entry breakdown**
-```bash
-zdu --no-tui --format human --summarize=false /home/user/git
-# Entries:
-#   src/          8.4M
-#   lib/          3.1M
-#   docs/         1.2M
-#
-# Summary:
-#   Total size: 17.2M
-#   Files: 1423
-#   Directories: 87
-```
-
-**Parallel scan with cache refresh**
-```bash
-zdu --no-tui --parallel --jobs 8 --refresh-cache --cache-ttl 1800 /path/to/scan
-```
-
 **Benchmark mode**
 ```bash
 zdu --bench /home/user/git
-# worker_thread_ms=1150
-# stack_machine_ms=1230
 ```
+
+This prints `worker_thread_ms` for the recursive walker and `stack_machine_ms`
+for the explicit-stack walker to stderr. Both durations are in milliseconds.
 
 ## Cache behavior
 
-`zdu` stores recursive directory statistics in filesystem metadata: xattrs on Linux/macOS and NTFS alternate data streams on Windows. The v3 cache record stores:
+ZDU stores recursive sizes, file and directory counts, expiry times, and cache
+generations in `user.zdu.dir_stats.v4`. It uses extended attributes on Linux
+and macOS and NTFS alternate data streams on Windows. Directories with their
+original cache generation can fall back to older v3 records or size-only v2
+records when the v4 record is absent.
 
-- total allocated size
-- recursive file count
-- recursive directory count
-- expiration time
+Plain `--no-tui` scans bypass the metadata cache. The TUI normally recomputes
+totals on startup and writes directory records from the bottom up when the
+filesystem supports them. During default serial navigation, it uses cached
+subdirectory totals and displays unknown totals for missing or expired records.
 
-The older size-only v2 cache record is still written for compatibility and can still be read as a fallback, but v3 is preferred when present.
-
-On Windows, `zdu` stores the same cache records in NTFS alternate data streams attached to each directory, using `:user.zdu.dir_stats.v3:$DATA` and `:user.zdu.dir_size.v2:$DATA`. If the target filesystem does not support alternate data streams, cache reads simply miss and cache writes are ignored.
-
-By default:
-
-- On every fresh process start, the initial loading screen recomputes directory stats from the filesystem.
-- That initial scan writes directory stats back to the metadata cache from the bottom up.
-- There is no in-process session-size cache.
-- Post-startup navigation reads directory stats from the metadata cache only.
-
-With cache enabled:
-
-- `--cache-ttl <seconds>` allows a fresh process start to trust existing cache records.
-- Defaults to 60 seconds if `--cache-ttl` is provided without a value.
-- If a cache record is present and still within the TTL, the initial load may read it directly instead of recomputing that directory.
-- If the cache record is missing or expired, the initial load recomputes the directory and writes a fresh record.
+A positive `--cache-ttl` lets TUI startup and headless scans reuse unexpired
+subtree totals. The value sets the lifetime of newly written records. Existing
+records use their stored expiry. The flag defaults to 60 seconds when given
+without a value. A zero TTL gives records written by a scan no time-based expiry.
 
 ### Keeping the cache warm
 
-Use `--refresh-cache` when you want a non-interactive run to recompute and rewrite cache entries instead of trusting existing ones. A common setup is a local cron job that refreshes every 30 minutes and writes a 30-minute TTL:
-
-```cron
-*/30 * * * * /usr/local/bin/zdu --no-tui --refresh-cache --cache-ttl 1800 /path/to/scan >/dev/null 2>&1
-```
-
-For a little scheduling slack, set the TTL slightly longer than the cadence:
+`--refresh-cache` recomputes totals from the filesystem and writes fresh cache
+records. The following cron example refreshes every 30 minutes with a 35-minute
+TTL. Adjust the executable and scan paths for your installation.
 
 ```cron
 */30 * * * * /usr/local/bin/zdu --no-tui --refresh-cache --cache-ttl 2100 /path/to/scan >/dev/null 2>&1
@@ -170,19 +149,25 @@ For a little scheduling slack, set the TTL slightly longer than the cadence:
 
 ## Delete behavior
 
-Deleting a file or directory updates cached parent directory stats by subtracting the deleted entry's known `{size, file_count, dir_count}` while walking up the current navigation chain. It does not rescan or recompute children after the delete.
+Once the TUI shows the complete confirmation prompt, press uppercase `Y` or
+`Enter` to confirm. Press lowercase `n` or `Esc` to cancel. ZDU checks the
+selected entries before starting permanent deletion. During deletion, `Esc`
+requests cancellation. Items already removed stay deleted.
 
-If a parent directory has neither loaded summary stats nor a readable cache record, that parent cache update is skipped instead of forcing a recompute.
-
-The delete confirmation prompt highlights the uppercase `Y` in `[Y/n]`; pressing uppercase `Y` confirms, `Enter` confirms, lowercase `n` cancels, and `Escape` cancels.
+When any entries are removed, ZDU attempts to invalidate cached totals for the
+containing directory and its filesystem ancestors. The TUI rescans the current
+directory and reloads affected parent views when you return to them.
 
 ## Parallel cache refresh
 
-`--parallel` enables dynamic directory-subtree splitting. The scheduler starts with immediate child directories, then lets workers split newly discovered large child directories into additional work items. Cached recursive file counts are used as cost estimates, so larger cached subtrees are scheduled first; when estimates are unavailable, workers still split while the shared queue is underfed.
+With multiple workers, `--parallel` starts with immediate child directories and
+can split nested subtrees across workers. Available cached file counts help the
+scheduler prioritize larger subtrees. Workers can also split subtrees when the
+queue has spare capacity. Parent totals are written after their scanned children
+finish.
 
-Parent directories wait for any split child futures before writing their own cache record, so directory stats are still written bottom-up even when work is split dynamically across workers. `--jobs` is not capped by the number of immediate child directories; a single huge top-level directory can still fan out into multiple nested worker tasks.
-
-The same flags work in both modes. In TUI mode, startup and directory-entry scans carry `--refresh-cache`, `--parallel`, and `--jobs` into the model. In no-TUI mode, the root summary scan uses the same dynamic scheduler and prints the final total.
+`--parallel`, `--jobs`, and `--refresh-cache` apply to both headless scans and TUI
+startup and directory navigation.
 
 ```bash
 zdu --no-tui --parallel --jobs 8 --refresh-cache --cache-ttl 1800 /path/to/scan
@@ -192,10 +177,8 @@ zdu --no-tui --parallel --jobs 8 --refresh-cache --cache-ttl 1800 /path/to/scan
 zdu --parallel --jobs 8 --refresh-cache --cache-ttl 1800 /path/to/scan
 ```
 
-This is most useful with a warm v3 cache, because cached file counts give the scheduler a better estimate of subtree cost.
+## Library API
 
-## How
-
-`zdu` computes directory sizes and recursive file counts, stores them in the metadata cache, and then reuses those records for navigation and weighted parallel scheduling.
-
-The library API is summary-oriented: `scan()` returns totals without retaining per-entry names or paths, and `scanAndFormat()` streams entry output directly to the supplied writer.
+In Zig, `zdu.scan()` returns totals, elapsed time, and an error count.
+`zdu.scanAndFormat()` can stream per-entry output to a writer when
+`.summarize = false`.
