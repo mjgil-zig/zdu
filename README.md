@@ -19,7 +19,11 @@ curl -fsSL https://mjgil.com/zdu/install.sh | bash
 irm https://mjgil.com/zdu/install.ps1 | iex
 ```
 
-The Windows installer downloads the native `zdu-<arch>-windows.zip` release asset, verifies its checksum when available, installs `zdu.exe`, and adds the install directory to the user PATH unless `-NoModifyPath` is passed.
+The Windows installer downloads the native `zdu-<arch>-windows.zip` release asset, verifies its SHA-256 checksum, installs `zdu.exe`, and adds the install directory to the user PATH unless `-NoModifyPath` is passed.
+
+[GitHub Releases](https://github.com/mjgil-zig/zdu/releases/latest) also provides
+archives and SHA-256 checksums for x86-64 and ARM64 on Windows, Linux, and macOS.
+The installers verify the archive before replacing an existing executable.
 
 ## Performance
 

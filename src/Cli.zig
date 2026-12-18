@@ -100,7 +100,7 @@ fn runNoTui(io: std.Io, allocator: mem.Allocator, config: Config) !void {
     try stdout.flush();
 }
 
-const version = "0.1.0";
+const version = @import("build_options").version;
 
 const Config = struct {
     cwd: []const u8 = ".",

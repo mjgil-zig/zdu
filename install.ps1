@@ -16,12 +16,12 @@ Install zdu for Windows.
 
 Usage:
   irm https://mjgil.com/zdu/install.ps1 | iex
-  powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.0
+  powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.3.0
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Dir `$env:USERPROFILE\bin
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -NoModifyPath
 
 Options:
-  -Version <version>     Install a specific version, e.g. 0.1.0 or v0.1.0
+  -Version <version>     Install a specific version, e.g. 0.3.0 or v0.3.0
   -Dir <directory>       Install directory. Default: %LOCALAPPDATA%\Programs\zdu\bin
   -NoModifyPath          Do not update the user PATH
   -Help                  Show this help
@@ -73,21 +73,15 @@ try {
   Write-Host "Downloading $asset"
   Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archivePath
 
-  $checksumDownloaded = $false
-  try {
-    Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256" -OutFile $checksumPath
-    $checksumDownloaded = $true
-  } catch {
-    Write-Warning 'No checksum asset found; continuing without checksum verification.'
+  Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256" -OutFile $checksumPath
+  Write-Host 'Verifying checksum'
+  $expected = ((Get-Content -Raw $checksumPath).Trim() -split '\s+')[0].ToLowerInvariant()
+  if ($expected -notmatch '^[a-f0-9]{64}$') {
+    throw "invalid checksum asset"
   }
-
-  if ($checksumDownloaded) {
-    Write-Host 'Verifying checksum'
-    $expected = ((Get-Content -Raw $checksumPath).Trim() -split '\s+')[0].ToLowerInvariant()
-    $actual = (Get-FileHash -Algorithm SHA256 $archivePath).Hash.ToLowerInvariant()
-    if ($expected -ne $actual) {
-      throw "checksum mismatch: expected $expected, got $actual"
-    }
+  $actual = (Get-FileHash -Algorithm SHA256 $archivePath).Hash.ToLowerInvariant()
+  if ($expected -ne $actual) {
+    throw "checksum mismatch: expected $expected, got $actual"
   }
 
   Expand-Archive -Force -Path $archivePath -DestinationPath $tmp
@@ -99,7 +93,19 @@ try {
 
   New-Item -ItemType Directory -Force -Path $Dir | Out-Null
   $exeDest = Join-Path $Dir "$App.exe"
-  Copy-Item -Force -LiteralPath $exeSource -Destination $exeDest
+  $stagedExe = Join-Path $Dir ('.zdu-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+  try {
+    Copy-Item -LiteralPath $exeSource -Destination $stagedExe
+    if (Test-Path -LiteralPath $exeDest) {
+      [IO.File]::Replace($stagedExe, $exeDest, [NullString]::Value)
+    } else {
+      [IO.File]::Move($stagedExe, $exeDest)
+    }
+  } finally {
+    if (Test-Path -LiteralPath $stagedExe) {
+      Remove-Item -LiteralPath $stagedExe -Force
+    }
+  }
 
   if (-not $NoModifyPath) {
     $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')

@@ -10,9 +10,6 @@ on:
 permissions:
   contents: read
 
-env:
-  ZIG_VERSION: 0.16.0
-
 jobs:
   test:
     name: ${{ matrix.name }}
@@ -35,7 +32,7 @@ jobs:
             file_kind: ELF
 
           - name: macOS arm64
-            runner: macos-15
+            runner: macos-26
             target: aarch64-macos
             binary: zdu
             file_kind: Mach-O
@@ -46,38 +43,18 @@ jobs:
             binary: zdu
             file_kind: Mach-O
 
-          - name: Windows x86_64
-            runner: ubuntu-24.04
-            target: x86_64-windows
-            binary: zdu.exe
-            file_kind: PE32
-
-          - name: Windows arm64
-            runner: ubuntu-24.04
-            target: aarch64-windows
-            binary: zdu.exe
-            file_kind: PE32
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          version: ${{ env.ZIG_VERSION }}
+          python-version: "3.12"
+          architecture: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
 
-      - name: Cache Zig
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/zig
-            ~/Library/Caches/zig
-            .zig-cache
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'build.zig', 'src/**/*.zig', 'lib/**/*.zig') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-${{ env.ZIG_VERSION }}-
-            ${{ runner.os }}-${{ runner.arch }}-zig-
+      - name: Set up checksum-verified Zig
+        run: python ci/setup-zig.py
 
       - name: Show toolchain
         run: |
@@ -88,7 +65,7 @@ jobs:
         run: zig fmt --check build.zig build.zig.zon src lib
 
       - name: Run tests
-        run: zig build test --summary all
+        run: zig build test -Dfull-tests=true -j2 --summary all
 
       - name: Build debug
         run: zig build --summary all
@@ -129,8 +106,8 @@ jobs:
         run: |
           set -euo pipefail
           bin="zig-out/bin/${{ matrix.binary }}"
-          test -f "$bin"
-          file "$bin" || true
+          "$bin" --version
+          "$bin" --no-tui --summarize .
 
       - name: Smoke test xattrs
         if: runner.os == 'macOS'
@@ -146,28 +123,29 @@ jobs:
           test "$got" = "ok"
 
   windows-native-tests:
-    name: Windows native tests
-    runs-on: windows-latest
+    name: Windows native tests (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-windows
+          - runner: windows-11-arm
+            target: aarch64-windows
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          version: ${{ env.ZIG_VERSION }}
+          python-version: "3.12"
+          architecture: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
 
-      - name: Cache Zig
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~\AppData\Local\zig
-            .zig-cache
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'build.zig', 'src/**/*.zig', 'lib/**/*.zig') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-${{ env.ZIG_VERSION }}-
-            ${{ runner.os }}-${{ runner.arch }}-zig-
+      - name: Set up checksum-verified Zig
+        run: python ci/setup-zig.py
 
       - name: Show toolchain
         shell: pwsh
@@ -180,16 +158,24 @@ jobs:
         run: zig fmt --check build.zig build.zig.zon src lib
 
       - name: Run Windows tests
+        if: runner.arch != 'ARM64'
         shell: pwsh
-        run: zig build test --summary all
+        run: zig build test -Dfull-tests=true -j2 --summary all
 
-      - name: Build Windows debug
+      - name: Run the native Windows ARM64 harness
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
         shell: pwsh
-        run: zig build --summary all
+        run: |
+          zig build test-binaries -Dfull-tests=true -Dtarget=aarch64-windows -j2 --summary all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./zig-out/bin/zdu-app-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./zig-out/bin/zdu-lib-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows release
         shell: pwsh
-        run: zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows -Dcpu=baseline --summary all
+        run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} -Dcpu=baseline --summary all
 
       - name: Verify Windows executable
         shell: pwsh

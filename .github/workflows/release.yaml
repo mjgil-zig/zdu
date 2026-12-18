@@ -8,9 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  ZIG_VERSION: 0.16.0
-
 jobs:
   build:
     name: Build ${{ matrix.asset }}
@@ -23,139 +20,85 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             target: aarch64-macos
             asset: zdu-aarch64-macos.tar.gz
             binary: zdu
-            package: tar.gz
-            file_kind: Mach-O
 
           - runner: macos-15-intel
             target: x86_64-macos
             asset: zdu-x86_64-macos.tar.gz
             binary: zdu
-            package: tar.gz
-            file_kind: Mach-O
 
           - runner: ubuntu-24.04
             target: x86_64-linux-gnu
             asset: zdu-x86_64-linux.tar.gz
             binary: zdu
-            package: tar.gz
-            file_kind: ELF
 
           - runner: ubuntu-24.04-arm
             target: aarch64-linux-gnu
             asset: zdu-aarch64-linux.tar.gz
             binary: zdu
-            package: tar.gz
-            file_kind: ELF
 
-          - runner: ubuntu-24.04
+          - runner: windows-latest
             target: x86_64-windows
             asset: zdu-x86_64-windows.zip
             binary: zdu.exe
-            package: zip
-            file_kind: PE32
 
-          - runner: ubuntu-24.04
+          - runner: windows-11-arm
             target: aarch64-windows
             asset: zdu-aarch64-windows.zip
             binary: zdu.exe
-            package: zip
-            file_kind: PE32
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          version: ${{ env.ZIG_VERSION }}
+          python-version: "3.12"
+          architecture: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'x64' || '' }}
 
-      - name: Cache Zig
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/zig
-            ~/Library/Caches/zig
-            .zig-cache
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'build.zig', 'src/**/*.zig', 'lib/**/*.zig') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-${{ env.ZIG_VERSION }}-
-            ${{ runner.os }}-${{ runner.arch }}-zig-
+      - name: Set up checksum-verified Zig
+        run: python ci/setup-zig.py
 
-      - name: Run tests
-        run: zig build test --summary all
+      - name: Run native tests
+        if: runner.os != 'Windows' || runner.arch != 'ARM64'
+        run: zig build test -Dfull-tests=true -j2 --summary all
+
+      - name: Run the native Windows ARM64 harness
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          zig build test-binaries -Dfull-tests=true -Dtarget=aarch64-windows -j2 --summary all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./zig-out/bin/zdu-app-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./zig-out/bin/zdu-lib-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build release binary
         run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} -Dcpu=baseline --summary all
 
-      - name: Verify artifact platform
-        shell: bash
+      - name: Package and smoke-test native binary
+        run: python ci/package-release.py zig-out/bin/${{ matrix.binary }} ${{ matrix.asset }} ${{ github.ref_name }}
+
+      - name: Verify Windows installation and upgrade
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          set -euo pipefail
-
-          bin="zig-out/bin/${{ matrix.binary }}"
-          test -f "$bin"
-          if [ "${{ matrix.binary }}" = "zdu" ]; then
-            test -x "$bin"
-          fi
-          file "$bin"
-
-          case "${{ matrix.file_kind }}" in
-            Mach-O)
-              file "$bin" | grep -q 'Mach-O'
-              ;;
-            ELF)
-              file "$bin" | grep -q 'ELF'
-              ;;
-            PE32)
-              file "$bin" | grep -Eq 'PE32|MS Windows'
-              ;;
-            *)
-              echo "unknown file_kind: ${{ matrix.file_kind }}" >&2
-              exit 1
-              ;;
-          esac
-
-      - name: Package asset
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p package dist
-          cp "zig-out/bin/${{ matrix.binary }}" "package/${{ matrix.binary }}"
-          if [ "${{ matrix.binary }}" = "zdu" ]; then
-            chmod 755 package/zdu
-          fi
-
-          case "${{ matrix.package }}" in
-            tar.gz)
-              # Avoid macOS AppleDouble metadata in tarballs.
-              COPYFILE_DISABLE=1 tar -C package -czf "dist/${{ matrix.asset }}" "${{ matrix.binary }}"
-              ;;
-            zip)
-              ASSET="${{ matrix.asset }}" BINARY="${{ matrix.binary }}" python3 - <<'PY'
-          import os
-          import zipfile
-
-          asset = os.environ["ASSET"]
-          binary = os.environ["BINARY"]
-          with zipfile.ZipFile(os.path.join("dist", asset), "w", zipfile.ZIP_DEFLATED) as zf:
-              zf.write(os.path.join("package", binary), arcname=binary)
-          PY
-              ;;
-            *)
-              echo "unknown package kind: ${{ matrix.package }}" >&2
-              exit 1
-              ;;
-          esac
-
-          cd dist
-          shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
-          ls -lh
+          function Invoke-WebRequest {
+            param([switch]$UseBasicParsing, [string]$Uri, [string]$OutFile)
+            $asset = ([uri]$Uri).Segments[-1]
+            Copy-Item -LiteralPath (Join-Path "$env:GITHUB_WORKSPACE/dist" $asset) -Destination $OutFile
+          }
+          $destination = Join-Path $env:RUNNER_TEMP 'zdu install smoke'
+          $expected = "zdu " + $env:GITHUB_REF_NAME.TrimStart('v')
+          & ./install.ps1 -Version $env:GITHUB_REF_NAME -Dir $destination -NoModifyPath
+          & ./install.ps1 -Version $env:GITHUB_REF_NAME -Dir $destination -NoModifyPath
+          $actual = & (Join-Path $destination 'zdu.exe') --version
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) { throw "Unexpected installed version: $actual" }
 
       - name: Upload packaged asset
         uses: actions/upload-artifact@v4
@@ -190,13 +133,8 @@ jobs:
 
           ls -lh release-assets
 
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" release-assets/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
-          else
-            gh release create "$tag" release-assets/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$tag" \
-              --generate-notes
-          fi
+          gh release create "$tag" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$tag" \
+            --generate-notes

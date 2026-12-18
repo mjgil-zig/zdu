@@ -6,6 +6,7 @@ const zdu = @import("zdu");
 const Cache = @import("Cache.zig");
 const Scan = @import("Scan.zig");
 const mem = std.mem;
+const Removal = @import("Removal.zig");
 
 pub const Model = struct {
     io: std.Io,
@@ -17,6 +18,10 @@ pub const Model = struct {
     scroll_offset: usize = 0,
     last_visible_rows: usize = 0,
     confirm_delete: ?ConfirmDelete = null,
+    deletion: ?*DeleteJob = null,
+    needs_reload: bool = false,
+    status: ?[]const u8 = null,
+    partially_removed: usize = 0,
     parent: ?*Model = null,
     spinner_frame: usize = 0,
     cache_ttl_seconds: u64 = 0,
@@ -55,20 +60,51 @@ pub const Model = struct {
         file_count: u64 = 0,
         dir_count: u64 = 0,
         is_dir: bool,
+        known: bool = true,
+        measured: ?std.Io.File.Stat = null,
+        listing: ?Listing = null,
         role: EntryRole = .item,
     };
 
+    pub const Listing = struct {
+        entries: usize = 0,
+        names: u64 = 0,
+    };
+
     pub const ConfirmDelete = struct {
-        path: []u8,
-        is_dir: bool,
-        stats: DirStats,
-        entry_index: usize,
+        name: []u8,
+        parent: std.Io.Dir,
+        expected: std.Io.File.Stat,
+        fully_shown: bool = false,
+    };
+
+    pub const DeleteJob = struct {
+        io: std.Io,
+        cwd: []const u8,
+        target: ConfirmDelete,
+        thread: std.Thread = undefined,
+        progress: Removal.Progress = .{},
+        done: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+        cache_failed: bool = false,
+
+        pub fn run(job: *DeleteJob) void {
+            Removal.run(job.io, job.target.parent, job.cwd, job.target.name, job.target.expected, &job.progress) catch |err| {
+                job.failure = err;
+            };
+            if (job.progress.removed.load(.monotonic) != 0) {
+                job.progress.phase.store(.invalidating, .monotonic);
+                job.cache_failed = !(Removal.invalidateAncestors(job.io, job.target.parent) catch false);
+            }
+            job.done.store(true, .release);
+        }
     };
 
     pub const ScanFrame = struct {
         dir: std.Io.Dir,
         iter: std.Io.Dir.Iterator,
         entry_index: usize,
+        generation: ?Cache.Generation,
         total: DirStats = .{ .dir_count = 1 },
     };
 
@@ -99,6 +135,10 @@ pub const Model = struct {
         processed_bytes: u64 = 0,
         processed_dirs: u64 = 0,
         root_dir: std.Io.Dir,
+        generation: ?Cache.Generation,
+        measured: ?std.Io.File.Stat,
+        listing: ?Listing,
+        refresh_cache: bool,
         scan_stack: std.ArrayList(ScanFrame) = .empty,
         started_at: std.Io.Timestamp,
     };
@@ -211,14 +251,24 @@ pub const Model = struct {
         }
     }
 
+    pub fn releaseDeletion(model: *Model, job: *DeleteJob) void {
+        job.thread.join();
+        job.target.parent.close(model.io);
+        model.allocator.free(job.target.name);
+        model.allocator.destroy(job);
+        model.deletion = null;
+    }
+
     pub fn freeState(model: *Model) void {
+        if (model.deletion) |job| {
+            job.progress.cancelled.store(true, .monotonic);
+            model.releaseDeletion(job);
+        }
+        model.cancelDelete();
         model.freeLoading();
         model.allocator.free(model.cwd);
         freeEntryItems(model.allocator, model.entries);
         model.allocator.free(model.entries);
-        if (model.confirm_delete) |confirm| {
-            model.allocator.free(confirm.path);
-        }
     }
 
     pub fn freeLoading(model: *Model) void {
@@ -298,16 +348,16 @@ pub const Model = struct {
 
     pub fn appendParentEntry(model: *Model, entries_list: *std.ArrayList(Entry)) !void {
         if (model.parent) |parent| {
-            const parent_stats = parent.knownDirStats() orelse
-                Cache.readCachedDirStats(parent.cwd, model.allocator) orelse Cache.DirStats{};
+            const parent_stats = parent.knownDirStats() orelse Cache.readCachedDirStats(parent.cwd, model.allocator);
             try entries_list.append(model.allocator, try allocEntryOwned(
                 model.allocator,
                 "..",
                 parent.cwd,
-                parent_stats,
+                parent_stats orelse .{},
                 true,
                 .parent,
             ));
+            entries_list.items[entries_list.items.len - 1].known = parent_stats != null;
         }
     }
 
@@ -464,7 +514,7 @@ pub const Model = struct {
 
     pub fn knownDirStats(model: *Model) ?DirStats {
         if (model.entries.len > 0 and model.entries[0].role == .summary) {
-            return statsFromEntry(model.entries[0]);
+            return if (model.entries[0].known) statsFromEntry(model.entries[0]) else null;
         }
         return Cache.readCachedDirStats(model.cwd, model.allocator);
     }
@@ -473,89 +523,6 @@ pub const Model = struct {
         entry.size = stats.size;
         entry.file_count = stats.file_count;
         entry.dir_count = stats.dir_count;
-    }
-
-    pub fn updateParentEntryStats(model: *Model, stats: DirStats) void {
-        for (model.entries) |*entry| {
-            if (entry.role == .parent) {
-                updateEntryStats(entry, stats);
-                return;
-            }
-        }
-    }
-
-    pub fn updateSummaryEntryStats(model: *Model, stats: DirStats) void {
-        if (model.entries.len > 0 and model.entries[0].role == .summary) {
-            updateEntryStats(&model.entries[0], stats);
-        }
-    }
-
-    pub fn entryPathMatches(model: *Model, entry: Entry, target_path: []const u8) bool {
-        if (entry.path) |path| return mem.eql(u8, path, target_path);
-        const path = allocItemPath(model.allocator, model.cwd, entry.name) catch return false;
-        defer model.allocator.free(path);
-        return mem.eql(u8, path, target_path);
-    }
-
-    pub fn subtractEntryStatsByPath(model: *Model, target_path: []const u8, deleted_stats: DirStats) void {
-        for (model.entries) |*entry| {
-            if (entry.role != .item) continue;
-            if (!entryPathMatches(model, entry.*, target_path)) continue;
-            if (Scan.subtractStats(statsFromEntry(entry.*), deleted_stats)) |updated_stats| {
-                updateEntryStats(entry, updated_stats);
-            }
-            return;
-        }
-    }
-
-    pub fn propagateDeletedStats(model: *Model, deleted_stats: DirStats, deleted_path: []const u8) void {
-        var current: ?*Model = model;
-        var changed_path: []const u8 = deleted_path;
-        var child: ?*Model = null;
-
-        while (current) |cursor| {
-            const maybe_current_stats = knownDirStats(cursor);
-            if (child != null) subtractEntryStatsByPath(cursor, changed_path, deleted_stats);
-
-            if (maybe_current_stats) |current_stats| {
-                if (Scan.subtractStats(current_stats, deleted_stats)) |updated_stats| {
-                    updateSummaryEntryStats(cursor, updated_stats);
-                    Cache.writeCachedDirStats(cursor.cwd, updated_stats, cursor.cache_ttl_seconds, cursor.allocator);
-                    if (child) |child_model| child_model.updateParentEntryStats(updated_stats);
-                }
-            }
-
-            changed_path = cursor.cwd;
-            child = cursor;
-            current = cursor.parent;
-        }
-    }
-
-    pub fn freeEntryItem(allocator: mem.Allocator, entry: Entry) void {
-        allocator.free(entry.name);
-        if (entry.path) |path| allocator.free(path);
-    }
-
-    pub fn removeEntryAt(model: *Model, entry_index: usize) !void {
-        if (entry_index >= model.entries.len) return;
-        const old_entries = model.entries;
-        if (old_entries[entry_index].role != .item) return;
-
-        const updated = try model.allocator.alloc(Entry, old_entries.len - 1);
-        errdefer model.allocator.free(updated);
-
-        if (entry_index > 0) {
-            @memcpy(updated[0..entry_index], old_entries[0..entry_index]);
-        }
-        if (entry_index + 1 < old_entries.len) {
-            @memcpy(updated[entry_index..], old_entries[entry_index + 1 ..]);
-        }
-
-        freeEntryItem(model.allocator, old_entries[entry_index]);
-        model.allocator.free(old_entries);
-        model.entries = updated;
-        if (model.selected >= model.entries.len and model.entries.len > 0) model.selected = model.entries.len - 1;
-        model.resetEntryView();
     }
 
     pub fn entryIndexForMouseRow(model: *Model, mouse_row: i16) ?usize {
@@ -609,9 +576,10 @@ pub const Model = struct {
     }
 
     pub fn writeText(surface: *vxfw.Surface, allocator: mem.Allocator, text: []const u8, row: u16, start_col: u16, style: vaxis.Style) mem.Allocator.Error!void {
-        for (text, 0..) |ch, i| {
-            const col: u16 = start_col + @as(u16, @intCast(i));
-            const grapheme = try allocator.dupe(u8, &.{ch});
+        if (row >= surface.size.height) return;
+        for (text[0..@min(text.len, surface.size.width -| start_col)], 0..) |ch, i| {
+            const col = start_col + @as(u16, @intCast(i));
+            const grapheme = try allocator.dupe(u8, &.{if (ch < 32 or ch == 127) '?' else ch});
             surface.writeCell(col, row, .{
                 .char = .{ .grapheme = grapheme, .width = 1 },
                 .style = style,

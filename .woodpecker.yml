@@ -1,0 +1,21 @@
+labels:
+  platform: linux/arm64
+  backend: docker
+
+when:
+  - event: [push, pull_request, manual]
+
+steps:
+  - name: zig-tests-and-build
+    image: rust-ci:1.94.1-sccache
+    pull: false
+    commands:
+      - |
+        curl --fail --show-error --silent --location --retry 3 --output /tmp/zig.tar.xz https://ziglang.org/download/0.16.0/zig-aarch64-linux-0.16.0.tar.xz
+        echo 'ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17  /tmp/zig.tar.xz' | sha256sum -c -
+        python3 -m tarfile -e /tmp/zig.tar.xz /tmp
+        export PATH="/tmp/zig-aarch64-linux-0.16.0:$PATH"
+        zig fmt --check build.zig build.zig.zon src lib
+        zig build test -Dfull-tests=true -j2 --summary all
+        zig build -Doptimize=ReleaseFast -j2 --summary all
+        zig-out/bin/zdu --version

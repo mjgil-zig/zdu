@@ -8,6 +8,58 @@ const Scan = @import("Scan.zig");
 const mem = std.mem;
 const Model = @import("Model.zig").Model;
 
+fn sameMeasurement(before: std.Io.File.Stat, after: std.Io.File.Stat) bool {
+    return before.inode == after.inode and before.kind == after.kind and before.size == after.size and
+        before.mtime.nanoseconds == after.mtime.nanoseconds;
+}
+
+// NTFS can coalesce directory modification times. Compare its directory
+// entries as well so a same-tick edit cannot retain a known total.
+fn listing(dir: std.Io.Dir, io: std.Io) ?Model.Listing {
+    if (builtin.os.tag != .windows) return null;
+    var result: Model.Listing = .{};
+    var iter = dir.iterate();
+    while (iter.next(io) catch return null) |entry| {
+        result.entries += 1;
+        result.names +%= std.hash.Wyhash.hash(@intFromEnum(entry.kind), entry.name);
+    }
+    return result;
+}
+
+fn childListing(parent: std.Io.Dir, io: std.Io, name: []const u8, is_dir: bool) ?Model.Listing {
+    if (builtin.os.tag != .windows or !is_dir) return null;
+    const child = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch return null;
+    defer child.close(io);
+    return listing(child, io);
+}
+
+fn listingsMatch(before: ?Model.Listing, after: ?Model.Listing) bool {
+    return before != null and std.meta.eql(before, after);
+}
+
+fn recheckEntries(model: *Model, dir: std.Io.Dir, measured: ?std.Io.File.Stat, measured_listing: ?Model.Listing, entries: []Model.Entry) bool {
+    var complete = if (measured) |before| blk: {
+        const after = dir.stat(model.io) catch break :blk false;
+        break :blk sameMeasurement(before, after);
+    } else false;
+    if (builtin.os.tag == .windows) complete = complete and listingsMatch(measured_listing, listing(dir, model.io));
+    for (entries) |*entry| {
+        if (entry.role != .item) continue;
+        if (entry.measured) |before| {
+            const after = dir.statFile(model.io, entry.name, .{ .follow_symlinks = false }) catch {
+                entry.known = false;
+                complete = false;
+                continue;
+            };
+            if (!sameMeasurement(before, after)) entry.known = false;
+            if (builtin.os.tag == .windows and entry.is_dir and entry.known and
+                !listingsMatch(entry.listing, childListing(dir, model.io, entry.name, true))) entry.known = false;
+        } else entry.known = false;
+        complete = complete and entry.known;
+    }
+    return complete;
+}
+
 pub fn loadDir(model: *Model) !void {
     if (model.parallel) return model.loadDirParallel();
 
@@ -18,6 +70,9 @@ pub fn loadDir(model: *Model) !void {
 
     var dir = std.Io.Dir.cwd().openDir(model.io, model.cwd, .{ .iterate = true }) catch return;
     defer dir.close(model.io);
+    const generation = Cache.generation(dir);
+    const measured = dir.stat(model.io) catch null;
+    const measured_listing = listing(dir, model.io);
 
     var entries_list: std.ArrayList(Model.Entry) = .empty;
     defer entries_list.deinit(model.allocator);
@@ -26,13 +81,15 @@ pub fn loadDir(model: *Model) !void {
     try Model.appendParentEntry(model, &entries_list);
     try appendInitialEntries(model, dir, &entries_list, .eager);
 
+    const complete = recheckEntries(model, dir, measured, measured_listing, entries_list.items);
     Model.sortEntries(entries_list.items);
 
     if (model.parent == null) {
         try Model.prependRootSummary(model.allocator, &entries_list, model.cwd);
+        entries_list.items[0].known = complete;
     }
 
-    Cache.writeCachedDirStatsFd(dir, Model.currentDirStatsFromEntries(entries_list.items), model.cache_ttl_seconds);
+    if (complete) _ = Cache.publish(dir, Model.currentDirStatsFromEntries(entries_list.items), model.cache_ttl_seconds, generation);
     model.entries = try entries_list.toOwnedSlice(model.allocator);
     model.resetEntryView();
 }
@@ -45,6 +102,9 @@ pub fn loadDirParallel(model: *Model) !void {
 
     var dir = std.Io.Dir.cwd().openDir(model.io, model.cwd, .{ .iterate = true }) catch return;
     defer dir.close(model.io);
+    const generation = Cache.generation(dir);
+    const measured = dir.stat(model.io) catch null;
+    const measured_listing = listing(dir, model.io);
 
     var entries_list: std.ArrayList(Model.Entry) = .empty;
     defer entries_list.deinit(model.allocator);
@@ -59,8 +119,9 @@ pub fn loadDirParallel(model: *Model) !void {
     try Model.appendParentEntry(model, &entries_list);
 
     var iter = dir.iterate();
-    while (iter.next(model.io) catch null) |entry| {
+    while (try iter.next(model.io)) |entry| {
         const is_dir = entry.kind == .directory;
+        const entry_stat = dir.statFile(model.io, entry.name, .{ .follow_symlinks = false }) catch null;
         if (!is_dir and entry.kind != .file) continue;
 
         if (is_dir) {
@@ -87,6 +148,8 @@ pub fn loadDirParallel(model: *Model) !void {
                 true,
                 .item,
             ));
+            entries_list.items[entry_index].measured = entry_stat;
+            entries_list.items[entry_index].listing = childListing(dir, model.io, entry.name, true);
 
             if (cached == null) {
                 try tasks.append(model.allocator, .{
@@ -108,19 +171,22 @@ pub fn loadDirParallel(model: *Model) !void {
                 false,
                 .item,
             ));
+            entries_list.items[entries_list.items.len - 1].measured = entry_stat;
         }
     }
 
     sortEntryScanTasks(tasks.items);
     try model.scanEntryTasks(tasks.items, entries_list.items);
 
+    const complete = recheckEntries(model, dir, measured, measured_listing, entries_list.items);
     Model.sortEntries(entries_list.items);
 
     if (model.parent == null) {
         try Model.prependRootSummary(model.allocator, &entries_list, model.cwd);
+        entries_list.items[0].known = complete;
     }
 
-    Cache.writeCachedDirStatsFd(dir, Model.currentDirStatsFromEntries(entries_list.items), model.cache_ttl_seconds);
+    if (complete) _ = Cache.publish(dir, Model.currentDirStatsFromEntries(entries_list.items), model.cache_ttl_seconds, generation);
     model.entries = try entries_list.toOwnedSlice(model.allocator);
     model.resetEntryView();
 }
@@ -142,6 +208,9 @@ pub fn beginLoading(model: *Model) !void {
     defer entries_list.deinit(model.allocator);
     errdefer Model.freeEntryItems(model.allocator, entries_list.items);
     errdefer dir.close(model.io);
+    const generation = Cache.generation(dir);
+    const measured = dir.stat(model.io) catch null;
+    const measured_listing = listing(dir, model.io);
 
     try Model.appendParentEntry(model, &entries_list);
     try appendInitialEntries(model, dir, &entries_list, .loading);
@@ -149,6 +218,10 @@ pub fn beginLoading(model: *Model) !void {
     model.entries = try entries_list.toOwnedSlice(model.allocator);
     model.loading = .{
         .root_dir = dir,
+        .generation = generation,
+        .measured = measured,
+        .listing = measured_listing,
+        .refresh_cache = model.refresh_cache,
         .started_at = .now(model.io, .awake),
     };
     model.spinner_frame = 0;
@@ -167,11 +240,14 @@ pub fn advanceLoading(model: *Model) !void {
     loading = &model.loading.?;
     if (loading.processed < model.entries.len) return;
 
+    const complete = recheckEntries(model, loading.root_dir, loading.measured, loading.listing, model.entries);
     Model.sortEntries(model.entries);
 
     if (model.parent == null) {
         try model.prependRootSummaryToEntries();
+        model.entries[0].known = complete;
     }
+    if (complete) _ = Cache.publish(loading.root_dir, Model.currentDirStatsFromEntries(model.entries), model.cache_ttl_seconds, loading.generation);
 
     loading.root_dir.close(model.io);
     loading.scan_stack.deinit(model.allocator);
@@ -193,7 +269,7 @@ pub fn advanceLoadingStep(model: *Model) !bool {
             }
 
             if (entry.kind == .directory) {
-                switch (Scan.openChildDirForScan(frame.dir, model.io, entry.name, model.cache_ttl_seconds, !model.refresh_cache) orelse return true) {
+                switch (Scan.openChildDirForScan(frame.dir, model.io, entry.name, model.cache_ttl_seconds, !loading.refresh_cache) orelse return true) {
                     .cached_stats => |cached_stats| {
                         Scan.addStats(&frame.total, cached_stats);
                         loading.processed_bytes += cached_stats.size;
@@ -212,7 +288,7 @@ pub fn advanceLoadingStep(model: *Model) !bool {
         }
 
         const completed = loading.scan_stack.pop().?;
-        Cache.writeCachedDirStatsFd(completed.dir, completed.total, model.cache_ttl_seconds);
+        _ = Cache.publish(completed.dir, completed.total, model.cache_ttl_seconds, completed.generation);
         completed.dir.close(model.io);
 
         if (loading.scan_stack.items.len > 0) {
@@ -240,7 +316,8 @@ pub fn advanceLoadingStep(model: *Model) !bool {
         return true;
     }
 
-    switch (Scan.openChildDirForScan(loading.root_dir, model.io, entry.name, model.cache_ttl_seconds, !model.refresh_cache) orelse {
+    switch (Scan.openChildDirForScan(loading.root_dir, model.io, entry.name, model.cache_ttl_seconds, !loading.refresh_cache) orelse {
+        entry.known = false;
         try model.finalizeLoadingEntry(idx, .{}, false);
         return true;
     }) {
@@ -258,17 +335,12 @@ pub fn advanceLoadingStep(model: *Model) !bool {
     }
 }
 
-pub fn finalizeLoadingEntry(model: *Model, entry_index: usize, stats: Model.DirStats, cache_written: bool) !void {
+pub fn finalizeLoadingEntry(model: *Model, entry_index: usize, stats: Model.DirStats, _: bool) !void {
     const loading = &model.loading.?;
     if (entry_index < model.entries.len) {
         model.entries[entry_index].size = stats.size;
         model.entries[entry_index].file_count = stats.file_count;
         model.entries[entry_index].dir_count = stats.dir_count;
-        if (!cache_written and model.entries[entry_index].is_dir and model.entries[entry_index].role == .item) {
-            const full_path = try model.allocEntryPath(model.entries[entry_index]);
-            defer model.allocator.free(full_path);
-            Cache.writeCachedDirStats(full_path, stats, model.cache_ttl_seconds, model.allocator);
-        }
     }
     loading.processed += 1;
     loading.entry_index += 1;
@@ -283,11 +355,6 @@ pub fn prependRootSummaryToEntries(model: *Model) !void {
     @memcpy(updated[1..], model.entries);
     model.allocator.free(model.entries);
     model.entries = updated;
-    if (model.loading) |loading| {
-        Cache.writeCachedDirStatsFd(loading.root_dir, total_stats, model.cache_ttl_seconds);
-    } else {
-        Cache.writeCachedDirStats(model.cwd, total_stats, model.cache_ttl_seconds, model.allocator);
-    }
 }
 
 pub fn pushLoadingFrame(loading: *Model.Loading, allocator: mem.Allocator, io: std.Io, dir: std.Io.Dir, entry_index: usize) !void {
@@ -297,14 +364,18 @@ pub fn pushLoadingFrame(loading: *Model.Loading, allocator: mem.Allocator, io: s
         .dir = owned_dir,
         .iter = owned_dir.iterateAssumeFirstIteration(),
         .entry_index = entry_index,
+        .generation = Cache.generation(owned_dir),
         .total = .{ .dir_count = 1 },
     });
 }
 
 pub fn appendInitialEntries(model: *Model, dir: std.Io.Dir, entries_list: *std.ArrayList(Model.Entry), mode: Model.InitialEntryMode) !void {
     var iter = dir.iterate();
-    while (iter.next(model.io) catch null) |entry| {
+    while (try iter.next(model.io)) |entry| {
         const is_dir = entry.kind == .directory;
+        const entry_stat = dir.statFile(model.io, entry.name, .{ .follow_symlinks = false }) catch null;
+        if (!is_dir and entry.kind != .file) continue;
+        const child_listing = childListing(dir, model.io, entry.name, is_dir);
         const stats: Model.DirStats = switch (mode) {
             .eager => if (is_dir) blk: {
                 const full_path = try std.fs.path.join(model.allocator, &.{ model.cwd, entry.name });
@@ -333,6 +404,10 @@ pub fn appendInitialEntries(model: *Model, dir: std.Io.Dir, entries_list: *std.A
             is_dir,
             .item,
         ));
+        const item = &entries_list.items[entries_list.items.len - 1];
+        item.measured = entry_stat;
+        item.listing = child_listing;
+        if (mode == .eager and is_dir and stats.dir_count == 0) item.known = false;
     }
 }
 

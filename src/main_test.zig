@@ -37,7 +37,8 @@ fn findFirstDirIndex(model: *Model) ?usize {
 }
 
 fn finishLoading(model: *Model, allocator: mem.Allocator, io: std.Io) !void {
-    while (model.loading != null) {
+    while (model.loading != null or model.deletion != null) {
+        if (model.deletion != null) try io.sleep(.fromMilliseconds(1), .awake);
         var ctx = testEventContext(allocator, io);
         defer ctx.cmds.deinit(allocator);
         try model.handleEvent(&ctx, .tick);
@@ -493,60 +494,30 @@ test "down key on an empty list does not underflow" {
     try std.testing.expect(ctx.redraw);
 }
 
-test "delete walks parent chain and updates cached stats without a rescan" {
-    switch (builtin.os.tag) {
-        .linux, .macos, .windows => {},
-        else => return error.SkipZigTest,
-    }
-
+test "deletion refreshes the directory and invalidates caches above the starting view" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "view");
+    try zduTestWriteFile(&tmp, "view/victim", "disposable");
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(root);
+    const view = try std.fs.path.join(allocator, &.{ root, "view" });
+    defer allocator.free(view);
+    Cache.writeCachedDirStats(root, .{ .size = 42 }, 60, allocator);
+    if (Cache.readCachedDirStats(root, allocator) == null) return error.SkipZigTest;
 
-    try tmp.dir.createDirPath(std.testing.io, "sub");
-
-    {
-        var root_file = try tmp.dir.createFile(std.testing.io, "root.bin", .{});
-        defer root_file.close(std.testing.io);
-        try root_file.writeStreamingAll(std.testing.io, &[_]u8{ 0, 1, 2 });
-    }
-    {
-        var child_file = try tmp.dir.createFile(std.testing.io, "sub/child.bin", .{});
-        defer child_file.close(std.testing.io);
-        try child_file.writeStreamingAll(std.testing.io, &[_]u8{ 0, 1, 2, 3, 4, 5, 6 });
-    }
-
-    const root_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer std.testing.allocator.free(root_path);
-    const child_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "sub" });
-    defer std.testing.allocator.free(child_path);
-    const root_file_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "root.bin" });
-    defer std.testing.allocator.free(root_file_path);
-
-    const model = try Model.init(std.testing.io, std.testing.allocator, root_path);
+    const model = try Model.init(io, allocator, view);
     defer model.deinit();
-
-    model.selected = findEntryIndex(model, "sub") orelse return error.SkipZigTest;
-    try model.navigateInto();
-    try finishLoading(model, std.testing.allocator, std.testing.io);
-
-    model.selected = findEntryIndex(model, "child.bin") orelse return error.SkipZigTest;
+    model.selected = findEntryIndex(model, "victim").?;
     try model.deleteSelected();
     try model.confirmDelete();
-
-    const remaining_size = Scan.fileSizeOnDisk(root_file_path, std.testing.allocator, std.testing.io);
-    const child_stats = try zduTestRequireCachedStats(child_path, std.testing.allocator);
-    const root_stats = try zduTestRequireCachedStats(root_path, std.testing.allocator);
-
-    try std.testing.expect(findEntryIndex(model, "child.bin") == null);
-    try std.testing.expectEqual(@as(u64, 0), child_stats.size);
-    try std.testing.expectEqual(@as(u64, 0), child_stats.file_count);
-    try std.testing.expectEqual(@as(u64, 1), child_stats.dir_count);
-    try std.testing.expectEqual(remaining_size, root_stats.size);
-    try std.testing.expectEqual(@as(u64, 1), root_stats.file_count);
-    try std.testing.expectEqual(@as(u64, 2), root_stats.dir_count);
-    try std.testing.expectEqualStrings("..", model.entries[0].name);
-    try std.testing.expectEqual(remaining_size, model.entries[0].size);
-    try std.testing.expectEqual(@as(u64, 1), model.entries[0].file_count);
+    try finishLoading(model, allocator, io);
+    try std.testing.expectEqual(@as(?[]const u8, null), model.status);
+    try std.testing.expect(findEntryIndex(model, "victim") == null);
+    try std.testing.expect(Cache.readCachedDirStats(root, allocator) == null);
+    try std.testing.expectEqual(@as(u64, 0), (try zduTestRequireCachedStats(view, allocator)).size);
 }
 
 test "uppercase Y confirms delete" {
@@ -571,7 +542,10 @@ test "uppercase Y confirms delete" {
     var ctx = testEventContext(std.testing.allocator, std.testing.io);
     defer ctx.cmds.deinit(std.testing.allocator);
 
+    model.confirm_delete.?.fully_shown = true;
     try model.handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'Y', .text = "Y" } });
+    try std.testing.expect(ctx.redraw);
+    try finishLoading(model, std.testing.allocator, std.testing.io);
 
     try std.testing.expect(model.confirm_delete == null);
     try std.testing.expect(ctx.redraw);
@@ -579,107 +553,88 @@ test "uppercase Y confirms delete" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, victim_path, .{}));
 }
 
-test "delete propagation skips missing cache instead of recomputing" {
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos and builtin.os.tag != .windows) return error.SkipZigTest;
-
+test "a macOS delete ACL is checked before removing siblings" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const Removal = @import("Removal.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-
-    const root_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer std.testing.allocator.free(root_path);
-
-    Cache.clearCachedDirStats(root_path, std.testing.allocator);
-
-    var model: Model = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .cwd = root_path,
-    };
-
-    model.propagateDeletedStats(.{ .size = 1, .file_count = 1 }, root_path);
-    try std.testing.expect(Cache.readCachedDirStats(root_path, std.testing.allocator) == null);
+    try tmp.dir.createDirPath(io, "target");
+    try zduTestWriteFile(&tmp, "target/ordinary", "keep");
+    try zduTestWriteFile(&tmp, "target/protected", "keep");
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(root);
+    const protected = try std.fs.path.join(allocator, &.{ root, "target", "protected" });
+    defer allocator.free(protected);
+    const user = try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/id", "-un" } });
+    defer allocator.free(user.stdout);
+    defer allocator.free(user.stderr);
+    const acl = try std.fmt.allocPrint(allocator, "{s} deny delete", .{std.mem.trim(u8, user.stdout, "\r\n")});
+    defer allocator.free(acl);
+    const chmod = try std.process.run(allocator, io, .{ .argv = &.{ "/bin/chmod", "+a", acl, protected } });
+    defer allocator.free(chmod.stdout);
+    defer allocator.free(chmod.stderr);
+    try std.testing.expect(chmod.term == .exited and chmod.term.exited == 0);
+    defer {
+        if (std.process.run(allocator, io, .{ .argv = &.{ "/bin/chmod", "-N", protected } })) |result| {
+            allocator.free(result.stdout);
+            allocator.free(result.stderr);
+        } else |_| {}
+    }
+    var progress: Removal.Progress = .{};
+    const expected = try tmp.dir.statFile(io, "target", .{});
+    try std.testing.expectError(error.DeleteAclDenied, Removal.run(io, tmp.dir, root, "target", expected, &progress));
+    try std.testing.expectEqual(@as(usize, 0), progress.removed.load(.monotonic));
+    _ = try tmp.dir.statFile(io, "target/ordinary", .{});
 }
 
-test "delete propagation skips stale undersized cache" {
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos and builtin.os.tag != .windows) return error.SkipZigTest;
-
+test "deletion rejects a replaced confirmation target" {
+    const Removal = @import("Removal.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-
-    const root_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer std.testing.allocator.free(root_path);
-
-    Cache.writeCachedDirStats(root_path, .{ .size = 1, .file_count = 1, .dir_count = 1 }, 60, std.testing.allocator);
-
-    var model: Model = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .cwd = root_path,
-        .cache_ttl_seconds = 60,
-    };
-
-    model.propagateDeletedStats(.{ .size = 2, .file_count = 1 }, root_path);
-
-    const cached = try zduTestRequireCachedStats(root_path, std.testing.allocator);
-    try std.testing.expectEqual(@as(u64, 1), cached.size);
-    try std.testing.expectEqual(@as(u64, 1), cached.file_count);
-    try std.testing.expectEqual(@as(u64, 1), cached.dir_count);
+    try zduTestWriteFile(&tmp, "selected", "old");
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(root);
+    const expected = try tmp.dir.statFile(io, "selected", .{});
+    try std.Io.Dir.rename(tmp.dir, "selected", tmp.dir, "parked", io);
+    try zduTestWriteFile(&tmp, "selected", "replacement");
+    var progress: Removal.Progress = .{};
+    try std.testing.expectError(error.TargetChanged, Removal.run(io, tmp.dir, root, "selected", expected, &progress));
+    _ = try tmp.dir.statFile(io, "selected", .{});
 }
 
-test "delete delta updates cached ancestors by walking the model chain" {
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos and builtin.os.tag != .windows) return error.SkipZigTest;
-
+test "a same-generation refresh cannot restore invalidated measured bytes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "sub");
+    const io = std.testing.io;
+    const dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    const before = Cache.generation(dir);
+    if (!Cache.publish(dir, .{}, 60, before)) return error.SkipZigTest;
+    try std.testing.expect(Cache.invalidate(dir, io));
+    try std.testing.expect(Cache.publish(dir, .{}, 60, Cache.generation(dir)));
+    try std.testing.expect(!Cache.publish(dir, .{ .size = 4096 }, 60, before));
+    try std.testing.expectEqual(@as(u64, 0), Cache.readCachedDirStatsFd(dir).?.size);
+}
 
-    const root_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer std.testing.allocator.free(root_path);
-    const child_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "sub" });
-    defer std.testing.allocator.free(child_path);
-    const deleted_path = try std.fs.path.join(std.testing.allocator, &.{ child_path, "victim.txt" });
-    defer std.testing.allocator.free(deleted_path);
-
-    Cache.writeCachedDirStats(root_path, .{ .size = 100, .file_count = 3, .dir_count = 2 }, 60, std.testing.allocator);
-    Cache.writeCachedDirStats(child_path, .{ .size = 70, .file_count = 2, .dir_count = 1 }, 60, std.testing.allocator);
-
-    var parent_entries = [_]Model.Entry{
-        .{ .name = @constCast(""), .path = root_path, .size = 100, .file_count = 3, .dir_count = 2, .is_dir = true, .role = .summary },
-        .{ .name = @constCast("sub"), .path = child_path, .size = 70, .file_count = 2, .dir_count = 1, .is_dir = true },
-    };
-    var parent_model: Model = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .cwd = root_path,
-        .entries = parent_entries[0..],
-        .cache_ttl_seconds = 60,
-    };
-
-    var child_entries = [_]Model.Entry{
-        .{ .name = @constCast(".."), .path = root_path, .size = 100, .file_count = 3, .dir_count = 2, .is_dir = true, .role = .parent },
-    };
-    var child_model: Model = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .cwd = child_path,
-        .entries = child_entries[0..],
-        .parent = &parent_model,
-        .cache_ttl_seconds = 60,
-    };
-
-    child_model.propagateDeletedStats(.{ .size = 30, .file_count = 1 }, deleted_path);
-
-    const child_stats = try zduTestRequireCachedStats(child_path, std.testing.allocator);
-    const root_stats = try zduTestRequireCachedStats(root_path, std.testing.allocator);
-
-    try std.testing.expectEqual(@as(u64, 40), child_stats.size);
-    try std.testing.expectEqual(@as(u64, 1), child_stats.file_count);
-    try std.testing.expectEqual(@as(u64, 1), child_stats.dir_count);
-    try std.testing.expectEqual(@as(u64, 70), root_stats.size);
-    try std.testing.expectEqual(@as(u64, 2), root_stats.file_count);
-    try std.testing.expectEqual(@as(u64, 2), root_stats.dir_count);
-    try std.testing.expectEqual(@as(u64, 40), parent_entries[1].size);
-    try std.testing.expectEqual(@as(u64, 70), child_entries[0].size);
+test "a changed child makes the initial directory summary unknown" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "child");
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(root);
+    const model = try Model.initLoadingWithOptions(io, allocator, root, .{});
+    defer model.deinit();
+    while (try model.advanceLoadingStep()) {}
+    try zduTestWriteFile(&tmp, "child/new", "new bytes");
+    try model.advanceLoading();
+    try std.testing.expect(!model.entries[0].known);
+    try std.testing.expect(!model.entries[findEntryIndex(model, "child").?].known);
 }
 
 test "computeDirSize counts allocated bytes for sparse files" {
@@ -1527,22 +1482,18 @@ test "Escape cancels delete confirmation" {
 }
 
 test "right-click on directory opens delete confirmation" {
-    var entries = [_]Model.Entry{
-        .{ .name = @constCast(""), .path = @constCast("/tmp"), .size = 10, .is_dir = true, .role = .summary },
-        .{ .name = @constCast("subdir"), .path = @constCast("/tmp/subdir"), .size = 5, .is_dir = true, .file_count = 0, .dir_count = 1 },
-    };
-    var model: Model = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .cwd = "",
-        .entries = entries[0..],
-        .selected = 1,
-        .last_visible_rows = 2,
-    };
-
-    var ctx = testEventContext(std.testing.allocator, std.testing.io);
-    defer ctx.cmds.deinit(std.testing.allocator);
-
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "subdir");
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(root);
+    const model = try Model.init(io, allocator, root);
+    defer model.deinit();
+    model.last_visible_rows = 2;
+    var ctx = testEventContext(allocator, io);
+    defer ctx.cmds.deinit(allocator);
     try model.handleEvent(&ctx, .{ .mouse = .{
         .type = .press,
         .button = .right,
@@ -1550,13 +1501,8 @@ test "right-click on directory opens delete confirmation" {
         .col = 0,
         .mods = .{},
     } });
-
-    try std.testing.expect(model.confirm_delete != null);
-    try std.testing.expect(model.confirm_delete.?.is_dir);
+    try std.testing.expectEqualStrings("subdir", model.confirm_delete.?.name);
     try std.testing.expect(ctx.redraw);
-
-    // Clean up allocated confirm_delete path
-    model.cancelDelete();
 }
 
 // ============================================
@@ -1620,7 +1566,7 @@ fn zduTestReadSurfaceRow(allocator: mem.Allocator, surface: vxfw.Surface, row: u
 // ============================================
 
 test "synthetic 100K file system scan consistency" {
-    if (!std.testing.environ.containsConstant("GITHUB_ACTIONS")) {
+    if (!@import("build_options").full_tests) {
         return error.SkipZigTest;
     }
 
@@ -1761,7 +1707,7 @@ test "synthetic 100K file system scan consistency" {
 }
 
 test "synthetic file system draw displays correct sizes" {
-    if (!std.testing.environ.containsConstant("GITHUB_ACTIONS")) {
+    if (!@import("build_options").full_tests) {
         return error.SkipZigTest;
     }
 
@@ -1881,7 +1827,7 @@ test "synthetic file system draw displays correct sizes" {
 }
 
 test "synthetic fs delete updates parent sizes recursively" {
-    if (!std.testing.environ.containsConstant("GITHUB_ACTIONS")) {
+    if (!@import("build_options").full_tests) {
         return error.SkipZigTest;
     }
 
@@ -1940,6 +1886,7 @@ test "synthetic fs delete updates parent sizes recursively" {
     model.selected = file_idx;
     try model.deleteSelected();
     try model.confirmDelete();
+    try finishLoading(model, allocator, io);
 
     // File should be gone from current entries
     try std.testing.expect(findEntryIndex(model, "f000") == null);
@@ -1982,6 +1929,7 @@ test "synthetic fs delete updates parent sizes recursively" {
     model.selected = s01_idx;
     try model.deleteSelected();
     try model.confirmDelete();
+    try finishLoading(model, allocator, io);
 
     // s01 should be gone from d00 entries
     try std.testing.expect(findEntryIndex(model, "s01") == null);

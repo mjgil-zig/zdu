@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+### Fixed
+
+- Preflight recursive deletion, verify entry identity, and keep the TUI responsive with progress and cancellation.
+- Invalidate stale directory caches after deletion and reject publications from scans that started before invalidation.
+- Display unknown totals when directory entries change during a scan.
+- Verify downloaded archives before installing and replace existing binaries from a staged file.
+- Match the CLI version to the package manifest and run the native test harness and archive smoke test on each release platform.
+
 ### Added
 
 - `--help` / `-h` flag showing usage and all available options

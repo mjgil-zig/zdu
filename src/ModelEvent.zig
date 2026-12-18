@@ -7,6 +7,7 @@ const Cache = @import("Cache.zig");
 const Scan = @import("Scan.zig");
 const mem = std.mem;
 const Model = @import("Model.zig").Model;
+const Nav = @import("ModelNav.zig");
 
 pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
     switch (event) {
@@ -18,6 +19,12 @@ pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) an
             return;
         },
         .tick => {
+            if (model.deletion) |job| {
+                if (job.done.load(.acquire)) Nav.finishDeletion(model, job);
+                if (model.deletion != null or model.loading != null) try ctx.tick(Model.loading_tick_ms, model.widget());
+                ctx.redraw = true;
+                return;
+            }
             if (model.loading != null) {
                 model.spinner_frame = (model.spinner_frame + 1) % Model.loading_frames.len;
                 model.advanceLoading() catch {};
@@ -29,6 +36,13 @@ pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) an
             return;
         },
         .key_press => |key| {
+            if (model.deletion) |job| {
+                if (key.codepoint == vaxis.Key.escape) {
+                    job.progress.cancelled.store(true, .monotonic);
+                    ctx.redraw = true;
+                }
+                return;
+            }
             if (model.loading != null) {
                 if (key.text) |text| {
                     if (text.len == 1 and text[0] == 'q') {
@@ -42,11 +56,13 @@ pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) an
                 return;
             }
 
-            if (model.confirm_delete != null) {
+            if (model.confirm_delete) |confirm| {
                 if (key.text) |text| {
-                    if (mem.eql(u8, text, "Y")) {
-                        model.confirmDelete() catch {};
-                        if (model.loading != null) try ctx.tick(Model.loading_tick_ms, model.widget());
+                    if (mem.eql(u8, text, "Y") and confirm.fully_shown) {
+                        model.confirmDelete() catch |err| {
+                            model.status = @errorName(err);
+                        };
+                        if (model.deletion != null) try ctx.tick(Model.loading_tick_ms, model.widget());
                         ctx.redraw = true;
                         return;
                     }
@@ -56,9 +72,11 @@ pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) an
                         return;
                     }
                 }
-                if (key.codepoint == vaxis.Key.enter) {
-                    model.confirmDelete() catch {};
-                    if (model.loading != null) try ctx.tick(Model.loading_tick_ms, model.widget());
+                if (key.codepoint == vaxis.Key.enter and confirm.fully_shown) {
+                    model.confirmDelete() catch |err| {
+                        model.status = @errorName(err);
+                    };
+                    if (model.deletion != null) try ctx.tick(Model.loading_tick_ms, model.widget());
                     ctx.redraw = true;
                     return;
                 }
@@ -91,7 +109,9 @@ pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) an
                         model.navigateInto() catch {};
                         if (model.loading != null) try ctx.tick(Model.loading_tick_ms, model.widget());
                     } else {
-                        model.deleteSelected() catch {};
+                        model.deleteSelected() catch |err| {
+                            model.status = @errorName(err);
+                        };
                     }
                     ctx.redraw = true;
                 }
@@ -116,7 +136,9 @@ pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) an
             if (key.codepoint == vaxis.Key.delete) {
                 if (model.selected < model.entries.len) {
                     if (model.entries[model.selected].is_dir and Model.isSelectableEntry(model.entries[model.selected])) {
-                        model.deleteSelected() catch {};
+                        model.deleteSelected() catch |err| {
+                            model.status = @errorName(err);
+                        };
                         ctx.redraw = true;
                     }
                 }
@@ -130,7 +152,7 @@ pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) an
             }
         },
         .mouse => |mouse| {
-            if (model.loading != null) return;
+            if (model.loading != null or model.deletion != null) return;
             if (model.confirm_delete != null) return;
             if (mouse.type == .motion) {
                 const shape: vaxis.Mouse.Shape = if (model.entryIndexForMouseRow(mouse.row) != null) .pointer else .default;
@@ -147,7 +169,9 @@ pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) an
                             model.navigateInto() catch {};
                             if (model.loading != null) try ctx.tick(Model.loading_tick_ms, model.widget());
                         } else {
-                            model.deleteSelected() catch {};
+                            model.deleteSelected() catch |err| {
+                                model.status = @errorName(err);
+                            };
                         }
                         ctx.redraw = true;
                         return;
@@ -156,7 +180,9 @@ pub fn handleEvent(model: *Model, ctx: *vxfw.EventContext, event: vxfw.Event) an
                     if (model.entryIndexForMouseRow(mouse.row)) |entry_idx| {
                         model.selected = entry_idx;
                         if (model.entries[entry_idx].is_dir) {
-                            model.deleteSelected() catch {};
+                            model.deleteSelected() catch |err| {
+                                model.status = @errorName(err);
+                            };
                         }
                         ctx.redraw = true;
                         return;

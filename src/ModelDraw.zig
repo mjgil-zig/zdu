@@ -40,20 +40,37 @@ pub fn draw(model: *Model, ctx: vxfw.DrawContext) mem.Allocator.Error!vxfw.Surfa
         try model.drawEntryLine(&surface, ctx.arena, entry_idx, row);
     }
 
-    const help = "up/down: navigate | Enter/Right: open/del | Delete: del dir | Backspace/Left/Esc: go up | q: quit";
+    if (model.deletion) |job| {
+        const phase = job.progress.phase.load(.monotonic);
+        const count = if (phase == .checking) job.progress.checked.load(.monotonic) else job.progress.removed.load(.monotonic);
+        const message = switch (phase) {
+            .checking => try std.fmt.allocPrint(ctx.arena, "Checked {d} entries | Esc cancels", .{count}),
+            .removing => try std.fmt.allocPrint(ctx.arena, "Removed {d} entries | Esc cancels", .{count}),
+            .invalidating => "Updating directory caches",
+        };
+        try Model.writeText(&surface, ctx.arena, message, height -| 1, 0, .{ .fg = .{ .index = 12 } });
+        return surface;
+    }
+    const help = if (model.partially_removed > 0 and model.status != null)
+        try std.fmt.allocPrint(ctx.arena, "Removed {d} entries before stopping: {s}", .{ model.partially_removed, model.status.? })
+    else
+        model.status orelse "up/down: navigate | Enter/Right: open/del | Delete: del dir | Backspace/Left/Esc: go up | q: quit";
     try Model.writeText(&surface, ctx.arena, help, height -| 1, 0, .{ .fg = .{ .index = 8 } });
 
-    if (model.confirm_delete) |confirm| {
-        const prefix_text = try std.fmt.allocPrint(ctx.arena, "Delete {s}? [", .{confirm.path});
-        const suffix_text = "/n]";
-        const dialog_len = prefix_text.len + 1 + suffix_text.len;
-        const dialog_row = height / 2 -| 1;
-        const dialog_col = @as(u16, @intCast((width -| @min(width, @as(u16, @intCast(dialog_len)))) / 2));
-        const dialog_style: vaxis.Style = .{ .bg = .{ .index = 1 }, .fg = .{ .index = 15 } };
-        const confirm_style: vaxis.Style = .{ .bg = .{ .index = 15 }, .fg = .{ .index = 1 }, .bold = true };
-        try Model.writeText(&surface, ctx.arena, prefix_text, dialog_row, dialog_col, dialog_style);
-        try Model.writeText(&surface, ctx.arena, "Y", dialog_row, dialog_col + @as(u16, @intCast(prefix_text.len)), confirm_style);
-        try Model.writeText(&surface, ctx.arena, suffix_text, dialog_row, dialog_col + @as(u16, @intCast(prefix_text.len + 1)), dialog_style);
+    if (model.confirm_delete) |*confirm| {
+        const dialog = try std.fmt.allocPrint(ctx.arena, "Delete {f}?", .{std.zig.fmtString(confirm.name)});
+        const rows = @as(usize, height -| 3);
+        confirm.fully_shown = width > 0 and dialog.len <= rows * width;
+        const style: vaxis.Style = .{ .bg = .{ .index = 1 }, .fg = .{ .index = 15 } };
+        if (width > 0) {
+            for (0..rows) |i| {
+                const offset = i * width;
+                if (offset >= dialog.len) break;
+                try Model.writeText(&surface, ctx.arena, dialog[offset..], @intCast(i + 2), 0, style);
+            }
+        }
+        const hint = if (confirm.fully_shown) "Y confirms | Esc cancels" else "Resize to see the full name | Esc cancels";
+        try Model.writeText(&surface, ctx.arena, hint, height -| 1, 0, style);
     }
 
     return surface;
@@ -97,7 +114,7 @@ pub fn drawEntryLine(model: *Model, surface: *vxfw.Surface, allocator: mem.Alloc
         else => if (entry.is_dir) "[DIR] " else "[FILE]",
     };
     var size_buf: [32]u8 = undefined;
-    const size_str = Model.formatSize(&size_buf, entry.size);
+    const size_str = if (entry.known) Model.formatSize(&size_buf, entry.size) else "?";
     const line = if (entry.is_dir) blk: {
         const file_label = if (entry.file_count == 1) "file" else "files";
         if (entry.name.len == 0) {

@@ -4,6 +4,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const Manifest = struct { version: []const u8 };
+    const manifest = std.zon.parse.fromSliceAlloc(Manifest, b.allocator, @embedFile("build.zig.zon"), null, .{
+        .ignore_unknown_fields = true,
+    }) catch @panic("invalid package version");
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", manifest.version);
+    build_options.addOption(bool, "full_tests", b.option(bool, "full-tests", "Run synthetic filesystem tests") orelse false);
+
     const vaxis = b.dependency("vaxis", .{
         .target = target,
         .optimize = optimize,
@@ -21,6 +29,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_module.addImport("zdu", lib_module);
+    test_module.addOptions("build_options", build_options);
     test_module.addImport("vaxis", vaxis.module("vaxis"));
 
     const app_tests = b.addTest(.{
@@ -47,6 +56,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     exe_mod.addImport("zdu", lib_module);
+    exe_mod.addOptions("build_options", build_options);
     exe_mod.addImport("vaxis", vaxis.module("vaxis"));
 
     const exe = b.addExecutable(.{
@@ -54,6 +64,16 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_mod,
     });
     b.installArtifact(exe);
+
+    const test_binaries = b.step("test-binaries", "Install the CLI and test executables for native execution");
+    test_binaries.dependOn(install_step);
+    for ([_]*std.Build.Step.Compile{ app_tests, lib_tests }, [_][]const u8{ "zdu-app-tests", "zdu-lib-tests" }) |artifact, name| {
+        const filename = if (target.result.os.tag == .windows) b.fmt("{s}.exe", .{name}) else name;
+        test_binaries.dependOn(&b.addInstallArtifact(artifact, .{
+            .dest_dir = .{ .override = .bin },
+            .dest_sub_path = filename,
+        }).step);
+    }
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

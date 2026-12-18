@@ -13,12 +13,12 @@ Install zdu.
 
 Usage:
   curl -fsSL https://mjgil.com/zdu/install.sh | bash
-  curl -fsSL https://mjgil.com/zdu/install.sh | bash -s -- --version 0.1.0
+  curl -fsSL https://mjgil.com/zdu/install.sh | bash -s -- --version 0.3.0
   curl -fsSL https://mjgil.com/zdu/install.sh | bash -s -- --dir ~/.local/bin
   curl -fsSL https://mjgil.com/zdu/install.sh | bash -s -- --no-modify-path
 
 Options:
-  -v, --version <version>       Install a specific version, e.g. 0.1.0 or v0.1.0
+  -v, --version <version>       Install a specific version, e.g. 0.3.0 or v0.3.0
   -d, --dir <directory>         Install directory. Default: ~/.local/bin
       --no-modify-path          Do not edit shell startup files
   -h, --help                    Show this help
@@ -104,37 +104,38 @@ else
 fi
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+staged=
+cleanup() {
+  rm -rf -- "$tmp"
+  if [ -n "$staged" ]; then rm -f -- "$staged"; fi
+}
+trap cleanup EXIT
 
 echo "Installing ${APP} ${VERSION} for ${os}/${arch}"
 echo "Downloading ${asset}"
 
 curl -fL "$url" -o "$tmp/$asset"
+curl -fsSL "$url.sha256" -o "$tmp/$asset.sha256"
 
-if curl -fsL "$url.sha256" -o "$tmp/$asset.sha256"; then
-  echo "Verifying checksum"
-
-  if command -v shasum >/dev/null 2>&1; then
-    (
-      cd "$tmp"
-      shasum -a 256 -c "$asset.sha256"
-    )
-  elif command -v sha256sum >/dev/null 2>&1; then
-    (
-      cd "$tmp"
-      sha256sum -c "$asset.sha256"
-    )
-  else
-    echo "No SHA-256 verification tool found; skipping checksum verification." >&2
-  fi
+echo "Verifying checksum"
+expected="$(awk 'NR == 1 { print tolower($1) }' "$tmp/$asset.sha256")"
+[[ "$expected" =~ ^[a-f0-9]{64}$ ]] || err "invalid checksum asset"
+if command -v shasum >/dev/null 2>&1; then
+  actual="$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')"
+elif command -v sha256sum >/dev/null 2>&1; then
+  actual="$(sha256sum "$tmp/$asset" | awk '{ print $1 }')"
 else
-  echo "No checksum asset found; continuing without checksum verification." >&2
+  err "SHA-256 verification requires shasum or sha256sum"
 fi
+[ "$actual" = "$expected" ] || err "checksum mismatch for $asset"
 
-tar -xzf "$tmp/$asset" -C "$tmp"
+tar -xzf "$tmp/$asset" -C "$tmp" "$APP"
 
 install -d "$INSTALL_DIR"
-install -m 755 "$tmp/$APP" "$INSTALL_DIR/$APP"
+staged="$(mktemp "$INSTALL_DIR/.$APP.XXXXXXXX")"
+install -m 755 "$tmp/$APP" "$staged"
+mv -f "$staged" "$INSTALL_DIR/$APP"
+staged=
 
 append_path_line() {
   file="$1"

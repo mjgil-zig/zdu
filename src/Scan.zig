@@ -52,6 +52,7 @@ pub const CachedOrOpenDir = union(enum) {
 pub const StackFrame = struct {
     dir: std.Io.Dir,
     iter: std.Io.Dir.Iterator,
+    generation: ?Cache.Generation,
     total: DirStats = .{ .dir_count = 1 },
 };
 
@@ -61,11 +62,12 @@ pub fn pushDirStatsFrame(stack: *std.ArrayList(StackFrame), allocator: mem.Alloc
     try stack.append(allocator, .{
         .dir = owned_dir,
         .iter = owned_dir.iterateAssumeFirstIteration(),
+        .generation = Cache.generation(owned_dir),
     });
 }
 
 pub fn openChildDirForScan(parent_dir: std.Io.Dir, io: std.Io, name: []const u8, cache_ttl_seconds: u64, read_cache: bool) ?CachedOrOpenDir {
-    var dir = parent_dir.openDir(io, name, .{ .iterate = true }) catch return null;
+    var dir = parent_dir.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch return null;
     if (read_cache and cache_ttl_seconds > 0) {
         if (Cache.readCachedDirStatsFd(dir)) |cached_stats| {
             dir.close(io);
@@ -105,6 +107,7 @@ pub fn computeDirStatsInDir(dir: std.Io.Dir, io: std.Io, cache_ttl_seconds: u64,
         }
     }
 
+    const generation = Cache.generation(dir);
     var total: DirStats = .{ .dir_count = 1 };
     var iter = dir.iterateAssumeFirstIteration();
     while (iter.next(io) catch null) |entry| {
@@ -120,7 +123,7 @@ pub fn computeDirStatsInDir(dir: std.Io.Dir, io: std.Io, cache_ttl_seconds: u64,
             }
         }
     }
-    Cache.writeCachedDirStatsFd(dir, total, cache_ttl_seconds);
+    _ = Cache.publish(dir, total, cache_ttl_seconds, generation);
     return total;
 }
 
@@ -173,7 +176,7 @@ pub fn computeDirStatsStackWithCache(path: []const u8, allocator: mem.Allocator,
         }
 
         const completed = stack.pop().?;
-        Cache.writeCachedDirStatsFd(completed.dir, completed.total, cache_ttl_seconds);
+        _ = Cache.publish(completed.dir, completed.total, cache_ttl_seconds, completed.generation);
         completed.dir.close(io);
 
         if (stack.items.len > 0) {
@@ -232,6 +235,7 @@ pub const DynamicFrame = struct {
     path: []u8,
     dir: std.Io.Dir,
     iter: std.Io.Dir.Iterator,
+    generation: ?Cache.Generation,
     total: DirStats = .{ .dir_count = 1 },
     pending: std.ArrayList(*DynamicScanFuture) = .empty,
 };
@@ -326,6 +330,7 @@ pub fn pushDynamicFrame(stack: *std.ArrayList(DynamicFrame), allocator: mem.Allo
         .path = path,
         .dir = owned_dir,
         .iter = owned_dir.iterateAssumeFirstIteration(),
+        .generation = Cache.generation(owned_dir),
     }) catch {
         owned_dir.close(io);
         allocator.free(path);
@@ -352,7 +357,7 @@ pub fn completeDynamicFrame(ctx: *DynamicScanContext, frame: *DynamicFrame) DirS
         addStats(&frame.total, stats);
         ctx.allocator.destroy(future);
     }
-    Cache.writeCachedDirStatsFd(frame.dir, frame.total, ctx.cache_ttl_seconds);
+    _ = Cache.publish(frame.dir, frame.total, ctx.cache_ttl_seconds, frame.generation);
     return frame.total;
 }
 
@@ -428,7 +433,7 @@ pub fn computeDirStatsDynamicOwned(ctx: *DynamicScanContext, root_path: []u8) Di
             const estimate_files = if (cached) |cached_stats| cached_stats.file_count else 0;
             if (splitDynamicChild(ctx, frame, child_path, estimate_files)) continue;
 
-            const child_dir = frame.dir.openDir(ctx.io, entry.name, .{ .iterate = true }) catch {
+            const child_dir = frame.dir.openDir(ctx.io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch {
                 ctx.allocator.free(child_path);
                 continue;
             };
@@ -616,6 +621,7 @@ pub fn scanRootStatsMode(io: std.Io, allocator: mem.Allocator, cwd: []const u8, 
         tasks.deinit(allocator);
     }
 
+    const generation = Cache.generation(dir);
     var root_stats: DirStats = .{ .dir_count = 1 };
     var iter = dir.iterate();
     while (iter.next(io) catch null) |entry| {
@@ -672,7 +678,7 @@ pub fn scanRootStatsMode(io: std.Io, allocator: mem.Allocator, cwd: []const u8, 
         }
     }
 
-    Cache.writeCachedDirStats(cwd, root_stats, opts.cache_ttl_seconds, allocator);
+    _ = Cache.publish(dir, root_stats, opts.cache_ttl_seconds, generation);
     return root_stats;
 }
 

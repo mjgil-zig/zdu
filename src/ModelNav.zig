@@ -7,6 +7,7 @@ const Cache = @import("Cache.zig");
 const Scan = @import("Scan.zig");
 const mem = std.mem;
 const Model = @import("Model.zig").Model;
+const Removal = @import("Removal.zig");
 
 pub fn navigateInto(model: *Model) !void {
     if (model.selected >= model.entries.len) return;
@@ -49,40 +50,80 @@ pub fn navigateUp(model: *Model) !void {
         model.freeState();
         model.* = parent.*;
         model.allocator.destroy(parent);
+        if (model.needs_reload) try refresh(model);
     }
 }
 
 pub fn deleteSelected(model: *Model) !void {
-    if (model.selected >= model.entries.len) return;
+    if (model.selected >= model.entries.len or model.deletion != null) return;
     const entry = model.entries[model.selected];
+    if (entry.role != .item) return;
+    model.cancelDelete();
+    const parent = try std.Io.Dir.cwd().openDir(model.io, model.cwd, .{ .iterate = true });
+    errdefer parent.close(model.io);
+    const expected = try parent.statFile(model.io, entry.name, .{ .follow_symlinks = false });
+    if (entry.measured) |measured| {
+        if (!Removal.sameObject(measured, expected)) return error.TargetChanged;
+    }
     model.confirm_delete = .{
-        .path = try model.allocEntryPath(entry),
-        .is_dir = entry.is_dir,
-        .stats = Model.statsFromEntry(entry),
-        .entry_index = model.selected,
+        .name = try model.allocator.dupe(u8, entry.name),
+        .parent = parent,
+        .expected = expected,
     };
+    model.status = null;
 }
 
 pub fn confirmDelete(model: *Model) !void {
-    if (model.confirm_delete) |confirm| {
-        defer {
-            model.allocator.free(confirm.path);
-            model.confirm_delete = null;
-        }
-        const cwd = std.Io.Dir.cwd();
-        if (confirm.is_dir) {
-            cwd.deleteTree(model.io, confirm.path) catch return;
-        } else {
-            cwd.deleteFile(model.io, confirm.path) catch return;
-        }
-        model.propagateDeletedStats(confirm.stats, confirm.path);
-        model.removeEntryAt(confirm.entry_index) catch return;
-    }
+    const confirm = model.confirm_delete orelse return;
+    errdefer model.cancelDelete();
+    const current = try std.Io.Dir.cwd().openDir(model.io, model.cwd, .{});
+    defer current.close(model.io);
+    if (!Removal.sameObject(try current.stat(model.io), try confirm.parent.stat(model.io)))
+        return error.DirectoryChanged;
+
+    const job = try model.allocator.create(Model.DeleteJob);
+    errdefer model.allocator.destroy(job);
+    job.* = .{ .io = model.io, .target = confirm, .cwd = model.cwd };
+    job.thread = try std.Thread.spawn(.{}, Model.DeleteJob.run, .{job});
+    model.confirm_delete = null;
+    model.deletion = job;
 }
 
 pub fn cancelDelete(model: *Model) void {
     if (model.confirm_delete) |confirm| {
-        model.allocator.free(confirm.path);
+        confirm.parent.close(model.io);
+        model.allocator.free(confirm.name);
         model.confirm_delete = null;
     }
+}
+
+pub fn finishDeletion(model: *Model, job: *Model.DeleteJob) void {
+    const removed = job.progress.removed.load(.monotonic);
+    model.status = if (job.failure) |err| @errorName(err) else if (job.cache_failed)
+        "Some cached totals could not be invalidated."
+    else
+        null;
+    model.partially_removed = if (job.failure != null) removed else 0;
+    model.releaseDeletion(job);
+    if (removed == 0) return;
+
+    var cursor = model.parent;
+    while (cursor) |view| : (cursor = view.parent) {
+        view.needs_reload = true;
+        for (view.entries) |*entry| {
+            if (entry.is_dir) entry.known = false;
+        }
+    }
+    refresh(model) catch |err| {
+        if (model.status == null) model.status = @errorName(err);
+    };
+}
+
+fn refresh(model: *Model) !void {
+    const use_parallel = model.parallel;
+    model.parallel = false;
+    defer model.parallel = use_parallel;
+    model.needs_reload = false;
+    try model.beginLoading();
+    if (model.loading) |*loading| loading.refresh_cache = true;
 }
