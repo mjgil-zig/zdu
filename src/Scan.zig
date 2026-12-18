@@ -615,6 +615,8 @@ pub fn scanRootStatsMode(io: std.Io, allocator: mem.Allocator, cwd: []const u8, 
     var dir = std.Io.Dir.cwd().openDir(io, cwd, .{ .iterate = true }) catch return .{ .dir_count = 1 };
     defer dir.close(io);
 
+    // Even one root task can split into parallel work on its descendants.
+    const worker_count = resolvedWorkerCount(opts.parallel and mode == .stack, opts.num_threads, 1);
     var tasks: std.ArrayList(ParallelScanTask) = .empty;
     defer {
         for (tasks.items) |task| allocator.free(task.path);
@@ -627,25 +629,26 @@ pub fn scanRootStatsMode(io: std.Io, allocator: mem.Allocator, cwd: []const u8, 
     while (iter.next(io) catch null) |entry| {
         if (entry.kind == .directory) {
             const full_path = try std.fs.path.join(allocator, &.{ cwd, entry.name });
-            errdefer allocator.free(full_path);
             if (isGeneratedDirPath(full_path)) {
                 allocator.free(full_path);
                 continue;
             }
-            const estimate_files = if (Cache.readCachedDirStats(full_path, allocator)) |cached_stats| cached_stats.file_count else 0;
-            try tasks.append(allocator, .{
-                .path = full_path,
-                .estimate_files = estimate_files,
-            });
+            if (worker_count == 1) {
+                defer allocator.free(full_path);
+                const stats = try computeRootTaskStats(io, allocator, full_path, opts.cache_ttl_seconds, opts.refresh_cache, mode);
+                addStats(&root_stats, stats);
+            } else {
+                errdefer allocator.free(full_path);
+                const estimate_files = if (Cache.readCachedDirStats(full_path, allocator)) |cached_stats| cached_stats.file_count else 0;
+                try tasks.append(allocator, .{ .path = full_path, .estimate_files = estimate_files });
+            }
         } else if (entry.kind == .file) {
             addStats(&root_stats, fileEntryStats(fileSizeOnDiskAt(dir, entry.name, io)));
         }
     }
 
-    sortParallelTasks(tasks.items);
-
-    const worker_count = resolvedWorkerCount(opts.parallel and mode == .stack, opts.num_threads, tasks.items.len);
-    if (worker_count > 1) {
+    if (tasks.items.len != 0) {
+        sortParallelTasks(tasks.items);
         const inputs = try allocator.alloc(DynamicScanInput, tasks.items.len);
         defer allocator.free(inputs);
         for (tasks.items, 0..) |task, i| {
@@ -664,22 +667,33 @@ pub fn scanRootStatsMode(io: std.Io, allocator: mem.Allocator, cwd: []const u8, 
         defer allocator.free(results);
 
         for (results) |stats| addStats(&root_stats, stats);
-    } else {
-        for (tasks.items) |task| {
-            const stats = try computeRootTaskStats(
-                io,
-                allocator,
-                task.path,
-                opts.cache_ttl_seconds,
-                opts.refresh_cache,
-                mode,
-            );
-            addStats(&root_stats, stats);
-        }
     }
 
     _ = Cache.publish(dir, root_stats, opts.cache_ttl_seconds, generation);
     return root_stats;
+}
+
+test "serial cached scans do not retain a task for every top-level directory" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const child_count = 384;
+    const component = "d" ** 96;
+    for (0..child_count) |index| {
+        var name_buffer: [128]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "{s}-{d}", .{ component, index });
+        try tmp.dir.createDir(io, name, .default_dir);
+    }
+    const path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(path);
+
+    // Enough for the stack and paths of one child, too little to queue them all.
+    var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{};
+    defer std.testing.expectEqual(.ok, limited.deinit()) catch @panic("scan leaked memory");
+    limited.requested_memory_limit = 32 * 1024;
+    const result = try scanRootStats(io, limited.allocator(), path, .{ .refresh_cache = true });
+    try std.testing.expectEqual(@as(u64, child_count + 1), result.dir_count);
 }
 
 pub fn scanRootStats(io: std.Io, allocator: mem.Allocator, cwd: []const u8, opts: RootScanOptions) !DirStats {

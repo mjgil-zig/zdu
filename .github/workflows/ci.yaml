@@ -56,6 +56,10 @@ jobs:
       - name: Set up checksum-verified Zig
         run: python ci/setup-zig.py
 
+      - name: Test toolchain and native harness scripts
+        if: matrix.target == 'x86_64-linux-gnu'
+        run: python -B -m unittest discover -s ci -p 'test_*.py'
+
       - name: Show toolchain
         run: |
           zig version
@@ -164,14 +168,7 @@ jobs:
 
       - name: Run the native Windows ARM64 harness
         if: runner.os == 'Windows' && runner.arch == 'ARM64'
-        shell: pwsh
-        run: |
-          zig build test-binaries -Dfull-tests=true -Dtarget=aarch64-windows -j2 --summary all
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & ./zig-out/bin/zdu-app-tests.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & ./zig-out/bin/zdu-lib-tests.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: python ci/run-windows-arm-tests.py
 
       - name: Build Windows release
         shell: pwsh

@@ -33,12 +33,17 @@ The installers verify the archive before replacing an existing executable.
 | **zdu** | `zdu --no-tui "/home/user/git"` | **1.15** | **0.88** | **0.28** |
 
 ### Memory Usage
-| Directory Size | `zdu --no-tui` Memory | Other Tools Memory |
-|---|---:|---:|
-| 10k files | ~8 MB | ~50 MB |
-| 100k files | ~8 MB | ~450 MB |
-| 1M files | **~8 MB** | **800 MB+** |
-| 10M files | **~8.2 MB** | **2 GB+** |
+
+`zdu --no-tui` used about **2 MiB of peak resident memory** on Apple Silicon
+macOS. The table shows the median of seven runs per fixture with a release-mode
+build, measured using `/usr/bin/time -lp`.
+
+| Scan fixture | Peak resident memory |
+|---|---:|
+| 10,000 empty files | 1.81 MiB |
+| 100,000 empty files | 1.81 MiB |
+| 1,000,000 empty files | 1.75 MiB |
+| 32,000 top-level directories with a warm serial cache (`--cache-ttl 600`) | 1.84 MiB |
 
 The TUI keeps the visible directory entries for the current directory. During the initial loading scan it fills those entries in place; it no longer keeps a separate pending-entry list or a second finalized-entry list.
 

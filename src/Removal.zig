@@ -52,6 +52,13 @@ fn fileStat(dir: Dir, io: std.Io, name: []const u8) !Stat {
     return dir.statFile(io, name, .{ .follow_symlinks = false });
 }
 
+fn macRemovalStat(parent: Dir, name: [:0]const u8) !std.c.Stat {
+    var data: std.c.Stat = undefined;
+    if (std.c.fstatat(parent.handle, name, &data, std.c.AT.SYMLINK_NOFOLLOW) != 0)
+        return error.CannotCheckDeletion;
+    return data;
+}
+
 fn macAcl(path: [:0]const u8, permission: u32) !void {
     const acl = darwin.acl_get_link_np(path, 0x100) orelse {
         return switch (std.c.errno(@as(c_int, -1))) {
@@ -94,13 +101,11 @@ fn checkPlatform(allocator: std.mem.Allocator, parent: Dir, name: [:0]const u8, 
             return data.mnt_id;
         },
         .macos => {
-            var data: std.c.Stat = undefined;
-            if (std.c.fstatat(parent.handle, name, &data, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.CannotCheckDeletion;
+            const data = try macRemovalStat(parent, name);
             if (data.flags & 0x00060006 != 0) return error.RemovalProtected;
             const uid = std.c.geteuid();
             if (!parent_check and uid != 0 and data.uid != uid) {
-                var owner: std.c.Stat = undefined;
-                if (std.c.fstatat(parent.handle, ".", &owner, 0) != 0) return error.CannotCheckDeletion;
+                const owner = try macRemovalStat(parent, ".");
                 if (owner.mode & 0o1000 != 0 and owner.uid != uid) return error.StickyDirectory;
             }
             try macAcl(path, if (parent_check) 1 << 6 else 1 << 4);
@@ -212,4 +217,24 @@ pub fn invalidateAncestors(io: std.Io, parent: Dir) !bool {
         dir.close(io);
         dir = next;
     }
+}
+
+test "macOS removal reads inode, owner and sticky mode with the native stat ABI" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o1700));
+    const file = try tmp.dir.createFile(io, "owned-file", .{ .permissions = .fromMode(0o600) });
+    file.close(io);
+
+    const parent = try macRemovalStat(tmp.dir, ".");
+    const target = try macRemovalStat(tmp.dir, "owned-file");
+    try std.testing.expectEqual(std.c.geteuid(), parent.uid);
+    try std.testing.expectEqual(std.c.geteuid(), target.uid);
+    try std.testing.expectEqual(@as(u16, 0o1700), parent.mode & 0o7777);
+    try std.testing.expectEqual(@as(u16, 0o600), target.mode & 0o7777);
+    try std.testing.expectEqual(parent.dev, target.dev);
+    try std.testing.expectEqual((try fileStat(tmp.dir, io, "owned-file")).inode, target.ino);
 }

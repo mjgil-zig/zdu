@@ -311,6 +311,54 @@ test "Windows ADS cache round trip works by path and directory handle" {
     try std.testing.expect(Cache.readCachedDirStats(root_path, allocator) == null);
 }
 
+test "Windows cold ADS cache writes preserve directory mtime and known TUI totals" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const kernel32 = struct {
+        extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?std.os.windows.HANDLE) std.os.windows.HANDLE;
+        extern "kernel32" fn CloseHandle(std.os.windows.HANDLE) c_int;
+        extern "kernel32" fn SetFileTime(std.os.windows.HANDLE, ?*const std.os.windows.FILETIME, ?*const std.os.windows.FILETIME, ?*const std.os.windows.FILETIME) c_int;
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "child");
+    const payload = [_]u8{'x'} ** 8192;
+    try zduTestWriteFile(&tmp, "child/payload", &payload);
+
+    const root_path = try zduTestTmpPath(allocator, &tmp, "");
+    defer allocator.free(root_path);
+    const child_path = try zduTestTmpPath(allocator, &tmp, "child");
+    defer allocator.free(child_path);
+    const child_path_w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, child_path);
+    defer allocator.free(child_path_w);
+    {
+        // FILE_WRITE_ATTRIBUTES, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+        const handle = kernel32.CreateFileW(child_path_w, 0x100, 7, null, 3, 0x02000000, null);
+        try std.testing.expect(@intFromPtr(handle) != std.math.maxInt(usize));
+        defer _ = kernel32.CloseHandle(handle);
+        // An old write time makes an accidental timestamp update visible even
+        // on a filesystem that coalesces changes within a clock tick.
+        const old_time: std.os.windows.FILETIME = .{ .dwLowDateTime = 0, .dwHighDateTime = 0x01d60000 };
+        try std.testing.expect(kernel32.SetFileTime(handle, null, null, &old_time) != 0);
+    }
+    const before = try tmp.dir.statFile(io, "child", .{});
+    try std.testing.expect(Cache.readCachedDirStats(child_path, allocator) == null);
+
+    const model = try Model.initLoadingWithOptions(io, allocator, root_path, .{ .refresh_cache = true });
+    defer model.deinit();
+    try finishLoading(model, allocator, io);
+    const after = try tmp.dir.statFile(io, "child", .{});
+    try std.testing.expectEqual(before.mtime.nanoseconds, after.mtime.nanoseconds);
+    const cached = Cache.readCachedDirStats(child_path, allocator) orelse return error.TestUnexpectedResult;
+    const child = model.entries[findEntryIndex(model, "child") orelse return error.TestUnexpectedResult];
+    try std.testing.expect(child.known and model.entries[0].known);
+    try std.testing.expect(cached.size > 0);
+    try std.testing.expectEqual(cached.size, child.size);
+    try std.testing.expectEqual(cached.size, model.entries[0].size);
+}
+
 test "Windows ADS cache falls back to legacy v2 size stream" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
@@ -632,6 +680,33 @@ test "a changed child makes the initial directory summary unknown" {
     defer model.deinit();
     while (try model.advanceLoadingStep()) {}
     try zduTestWriteFile(&tmp, "child/new", "new bytes");
+    try model.advanceLoading();
+    try std.testing.expect(!model.entries[0].known);
+    try std.testing.expect(!model.entries[findEntryIndex(model, "child").?].known);
+}
+
+test "Windows detects a changed child even when the directory stat still matches" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "child");
+    const root = try zduTestTmpPath(allocator, &tmp, "");
+    defer allocator.free(root);
+    const model = try Model.initLoadingWithOptions(io, allocator, root, .{ .refresh_cache = true });
+    defer model.deinit();
+    while (try model.advanceLoadingStep()) {}
+    const child_index = findEntryIndex(model, "child") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(model.entries[child_index].known);
+    try std.testing.expectEqual(@as(u64, 0), model.entries[child_index].size);
+
+    try zduTestWriteFile(&tmp, "child/new", "new bytes");
+    // Force the stored stats to match the current stats, as they would when
+    // NTFS coalesces timestamps. Keep the listing captured before the scan.
+    model.loading.?.measured = try model.loading.?.root_dir.stat(io);
+    model.entries[child_index].measured = try tmp.dir.statFile(io, "child", .{ .follow_symlinks = false });
     try model.advanceLoading();
     try std.testing.expect(!model.entries[0].known);
     try std.testing.expect(!model.entries[findEntryIndex(model, "child").?].known);

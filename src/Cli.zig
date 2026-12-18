@@ -235,17 +235,24 @@ pub fn parseArgs(args: []const []const u8) !Config {
     return config;
 }
 
-pub fn main(init: std.process.Init) !void {
-    const temp_allocator = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(temp_allocator);
-
+pub fn main(init: std.process.Init.Minimal) !void {
+    var arg_storage = std.heap.stackFallback(1024, std.heap.page_allocator);
+    var args_arena = std.heap.ArenaAllocator.init(arg_storage.get());
+    defer args_arena.deinit();
+    const args = try init.args.toSlice(args_arena.allocator());
     const allocator = std.heap.smp_allocator;
 
     const config = try parseArgs(args);
+    var threaded = std.Io.Threaded.init(allocator, .{
+        .argv0 = .init(init.args),
+        .environ = init.environ,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
 
     if (config.help) {
         var stdout_buffer: [1024]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writer(init.io, &stdout_buffer);
+        var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
         const stdout = &stdout_writer.interface;
         try printHelp(stdout);
         try stdout.flush();
@@ -254,7 +261,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (config.version) {
         var stdout_buffer: [64]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writer(init.io, &stdout_buffer);
+        var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
         const stdout = &stdout_writer.interface;
         try stdout.print("zdu {s}\n", .{version});
         try stdout.flush();
@@ -262,15 +269,15 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (config.bench) {
-        try runBenchmarks(init.io, allocator, config.cwd, config.cache_ttl_seconds);
+        try runBenchmarks(io, allocator, config.cwd, config.cache_ttl_seconds);
         return;
     }
     if (config.no_tui) {
-        try runNoTui(init.io, allocator, config);
+        try runNoTui(io, allocator, config);
         return;
     }
 
-    const model = try Model.initLoadingWithOptions(init.io, allocator, config.cwd, .{
+    const model = try Model.initLoadingWithOptions(io, allocator, config.cwd, .{
         .cache_ttl_seconds = config.cache_ttl_seconds,
         .refresh_cache = config.refresh_cache,
         .parallel = config.parallel,
@@ -278,7 +285,10 @@ pub fn main(init: std.process.Init) !void {
     });
     defer model.deinit();
 
-    var app: vxfw.App = try .init(init.io, allocator, init.environ_map, &.{});
+    // Only the terminal UI needs a parsed environment map.
+    var environ_map = try init.environ.createMap(allocator);
+    defer environ_map.deinit();
+    var app: vxfw.App = try .init(io, allocator, &environ_map, &.{});
     defer app.deinit();
 
     try app.run(model.widget(), .{});
