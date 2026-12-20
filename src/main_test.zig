@@ -866,6 +866,20 @@ test "parseArgs: --summarize" {
     try std.testing.expect(config.summarize);
 }
 
+test "parseArgs: hard-link counting defaults and switches" {
+    const default_config = try parseArgs(&[_][]const u8{"zdu"});
+    try std.testing.expect(default_config.count_links);
+
+    const short_config = try parseArgs(&[_][]const u8{ "zdu", "-l" });
+    try std.testing.expect(short_config.count_links);
+
+    const long_config = try parseArgs(&[_][]const u8{ "zdu", "--count-links" });
+    try std.testing.expect(long_config.count_links);
+
+    const deduplicated = try parseArgs(&[_][]const u8{ "zdu", "--no-tui", "--no-count-links" });
+    try std.testing.expect(!deduplicated.count_links);
+}
+
 test "parallel scan tasks are sorted by cached file count" {
     var tasks = [_]Scan.ParallelScanTask{
         .{ .path = @constCast("small"), .estimate_files = 1 },
@@ -1524,6 +1538,44 @@ test "integration: --no-tui --summarize prints summary" {
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "total_size") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "total_files") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "total_dirs") != null);
+}
+
+test "integration: hard links count per path by default and --no-count-links deduplicates" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "first");
+    try tmp.dir.createDirPath(io, "second");
+    try zduTestWriteFile(&tmp, "first/payload", "hard link payload");
+    std.Io.Dir.hardLink(tmp.dir, "first/payload", tmp.dir, "first/alias", io, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.hardLink(tmp.dir, "first/payload", tmp.dir, "second/alias", io, .{}) catch return error.SkipZigTest;
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..] });
+    defer allocator.free(path);
+    const expected = Scan.fileSizeOnDiskAt(tmp.dir, "first/payload", io);
+
+    const counted = try std.process.run(allocator, io, .{
+        .argv = &.{ "./zig-out/bin/zdu", "--no-tui", "--format", "json", path },
+    });
+    defer {
+        allocator.free(counted.stdout);
+        allocator.free(counted.stderr);
+    }
+    const deduplicated = try std.process.run(allocator, io, .{
+        .argv = &.{ "./zig-out/bin/zdu", "--no-tui", "--format", "json", "--no-count-links", path },
+    });
+    defer {
+        allocator.free(deduplicated.stdout);
+        allocator.free(deduplicated.stderr);
+    }
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, counted.term);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, deduplicated.term);
+    const counted_needle = try std.fmt.allocPrint(allocator, "\"total_size\": {}", .{expected * 3});
+    defer allocator.free(counted_needle);
+    const deduplicated_needle = try std.fmt.allocPrint(allocator, "\"total_size\": {}", .{expected});
+    defer allocator.free(deduplicated_needle);
+    try std.testing.expect(std.mem.indexOf(u8, counted.stdout, counted_needle) != null);
+    try std.testing.expect(std.mem.indexOf(u8, deduplicated.stdout, deduplicated_needle) != null);
 }
 
 test "Escape cancels delete confirmation" {

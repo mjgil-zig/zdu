@@ -9,6 +9,7 @@ pub const SizedKind = struct {
     is_dir: bool,
     is_file: bool,
     size: u64,
+    identity: stat.FileIdentity = .{},
 };
 
 pub fn entryKindAndSize(
@@ -22,8 +23,8 @@ pub fn entryKindAndSize(
         return .{ .is_dir = true, .is_file = false, .size = 0 };
     }
     if (initial_kind == .file) {
-        const size = stat.fileSizeOnDiskAt(dir, name, io);
-        return .{ .is_dir = false, .is_file = true, .size = size };
+        const info = stat.fileInfoOnDiskAt(dir, name, io);
+        return .{ .is_dir = false, .is_file = true, .size = info.size, .identity = info.identity };
     }
 
     if (comptime stat.have_posix_stat) {
@@ -31,7 +32,7 @@ pub fn entryKindAndSize(
             const is_dir = stat.posixStatIsDirectory(s);
             const is_file = stat.posixStatIsRegular(s);
             const size = stat.posixStatAllocatedSize(s);
-            return .{ .is_dir = is_dir, .is_file = is_file, .size = size };
+            return .{ .is_dir = is_dir, .is_file = is_file, .size = size, .identity = stat.posixStatIdentity(s) };
         }
         // Fall through to statFile fallback; don't increment error_count yet
     }
@@ -44,6 +45,7 @@ pub fn entryKindAndSize(
         .is_dir = s.kind == .directory,
         .is_file = s.kind == .file,
         .size = s.size,
+        .identity = stat.fileStatIdentity(s),
     };
 }
 
@@ -54,6 +56,16 @@ pub fn recordEntry(size: u64, is_dir: bool, is_file: bool, totals: *zdu.ScanTota
     } else if (is_dir) {
         totals.total_dirs += 1;
     }
+}
+
+pub fn recordSizedEntry(kind: SizedKind, totals: *zdu.ScanTotals) !void {
+    var size = kind.size;
+    if (kind.is_file) {
+        if (totals.tracker) |tracker| {
+            if (try tracker.isDuplicate(kind.identity)) size = 0;
+        }
+    }
+    recordEntry(size, kind.is_dir, kind.is_file, totals);
 }
 
 pub fn walkDirStreaming(
@@ -88,11 +100,10 @@ pub fn walkDirStreaming(
 
         const kind = try entryKindAndSize(io, dir, entry.name, entry.kind, &totals.error_count);
         const is_dir = kind.is_dir;
-        const is_file = kind.is_file;
 
         if (is_dir and zdu.isGeneratedDirPath(full_path)) continue;
 
-        recordEntry(kind.size, is_dir, is_file, totals);
+        try recordSizedEntry(kind, totals);
 
         if (!opts.summarize) {
             try zdu.writeEntry(writer, opts.format, entry.name, full_path, kind.size, is_dir, depth, first_json_entry);
@@ -154,7 +165,6 @@ pub fn walkDirTotals(
 
         const kind = try entryKindAndSize(io, dir, entry.name, entry.kind, &totals.error_count);
         const is_dir = kind.is_dir;
-        const is_file = kind.is_file;
 
         if (is_dir and (opts.max_depth == null or depth < opts.max_depth.?)) {
             var full_path: ?[]const u8 = null;
@@ -166,7 +176,7 @@ pub fn walkDirTotals(
                 if (zdu.isGeneratedDirPath(full_path.?)) continue;
             }
 
-            recordEntry(kind.size, is_dir, is_file, totals);
+            try recordSizedEntry(kind, totals);
             totals.entry_count += 1;
 
             var subdir = dir.openDir(io, entry.name, .{
@@ -193,7 +203,7 @@ pub fn walkDirTotals(
             continue;
         }
 
-        recordEntry(kind.size, is_dir, is_file, totals);
+        try recordSizedEntry(kind, totals);
         totals.entry_count += 1;
     }
 }

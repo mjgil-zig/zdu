@@ -31,6 +31,23 @@ The installers verify the archive before replacing an existing executable.
 
 ## Performance
 
+### Speed and correctness checks
+
+Run the deterministic hard-link fixture check and interleaved timing comparison
+after a release build:
+
+```bash
+zig build -Doptimize=ReleaseFast
+python3 perf-links.py --zdu zig-out/bin/zdu
+```
+
+The script verifies default, `-l/--count-links`, and `--no-count-links` totals
+and reports median child CPU time and wall time. GitHub CI runs the same check
+on the Linux x86_64 release build with a smaller fixture and wider threshold.
+The job summary contains the timing table and the workflow uploads
+`perf-links.json` / `perf-links.txt` as a `zdu-perf-<sha>` artifact for 90 days
+so results can be compared from workflow history.
+
 ### Memory Usage
 
 `zdu --no-tui` used about **2 MiB of peak resident memory** on Apple Silicon
@@ -61,6 +78,8 @@ Options:
   --max-depth <n>         Limit recursion depth
   --show-hidden           Include dotfiles in output
   --summarize             Show totals only (default for --no-tui)
+  --no-count-links        Count each hard-linked inode once in fresh scans
+  -l, --count-links       Count hard links per path (default)
   --cache-ttl [seconds]   Trust cached stats within TTL (default 60s if no value)
   --refresh-cache         Recompute and rewrite cache entries
   --parallel              Enable parallel directory scanning
@@ -71,6 +90,13 @@ Options:
 `--max-depth` and `--show-hidden` apply to plain `--no-tui` scans. With a positive
 `--cache-ttl`, `--refresh-cache`, or `--parallel` (including `--jobs`), headless
 scans traverse the full tree and include hidden entries.
+
+Hard links are counted per path by default, matching earlier releases;
+`-l`/`--count-links` makes that explicit. `--no-count-links` counts each
+hard-linked inode once across directories in fresh headless and library scans.
+Headless scans using `--no-count-links` run fresh without reading or writing
+persistent cache records so deduplicated totals cannot mix with cached per-path
+totals. The interactive TUI currently uses the default path counting.
 
 In JSON output, `total_size` is in bytes. Depending on the build and available
 filesystem metadata, file sizes come from allocated blocks or apparent file

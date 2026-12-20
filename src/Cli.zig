@@ -29,7 +29,29 @@ fn benchmarkStackLoad(io: std.Io, allocator: mem.Allocator, cwd: []const u8, cac
     return @as(u64, @intCast(@divFloor(start.durationTo(end).nanoseconds, std.time.ns_per_ms)));
 }
 
-fn runBenchmarks(io: std.Io, allocator: mem.Allocator, cwd: []const u8, cache_ttl_seconds: u64) !void {
+fn benchmarkFreshLoad(io: std.Io, allocator: mem.Allocator, cwd: []const u8, count_links: bool) !u64 {
+    const start = std.Io.Timestamp.now(io, .awake);
+    _ = try zdu.scan(io, allocator, .{
+        .path = cwd,
+        .format = .human,
+        .summarize = true,
+        .show_hidden = false,
+        .max_depth = null,
+        .max_entries = null,
+        .parallel = false,
+        .num_threads = 1,
+        .count_links = count_links,
+    });
+    const end = std.Io.Timestamp.now(io, .awake);
+    return @as(u64, @intCast(@divFloor(start.durationTo(end).nanoseconds, std.time.ns_per_ms)));
+}
+
+fn runBenchmarks(io: std.Io, allocator: mem.Allocator, cwd: []const u8, cache_ttl_seconds: u64, count_links: bool) !void {
+    if (!count_links) {
+        const fresh_ms = try benchmarkFreshLoad(io, allocator, cwd, count_links);
+        std.debug.print("worker_thread_ms={d}\nstack_machine_ms={d}\n", .{ fresh_ms, fresh_ms });
+        return;
+    }
     const worker_ms = try benchmarkWorkerLoad(io, allocator, cwd, cache_ttl_seconds);
     const stack_ms = try benchmarkStackLoad(io, allocator, cwd, cache_ttl_seconds);
     std.debug.print("worker_thread_ms={d}\nstack_machine_ms={d}\n", .{ worker_ms, stack_ms });
@@ -40,7 +62,7 @@ fn runNoTui(io: std.Io, allocator: mem.Allocator, config: Config) !void {
     var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
 
-    const use_cache_path = config.cache_ttl_seconds > 0 or config.refresh_cache or config.parallel;
+    const use_cache_path = config.count_links and (config.cache_ttl_seconds > 0 or config.refresh_cache or config.parallel);
     const streaming_ok = !use_cache_path and !config.summarize;
 
     if (streaming_ok) {
@@ -53,6 +75,7 @@ fn runNoTui(io: std.Io, allocator: mem.Allocator, config: Config) !void {
             .max_entries = null,
             .parallel = config.parallel,
             .num_threads = if (config.num_threads == 0) 1 else config.num_threads,
+            .count_links = config.count_links,
         }, stdout);
         try stdout.flush();
         return;
@@ -75,6 +98,7 @@ fn runNoTui(io: std.Io, allocator: mem.Allocator, config: Config) !void {
             .max_entries = null,
             .parallel = config.parallel,
             .num_threads = if (config.num_threads == 0) 1 else config.num_threads,
+            .count_links = config.count_links,
         });
         break :blk Model.DirStats{
             .size = result.total_size,
@@ -116,6 +140,7 @@ const Config = struct {
     max_depth: ?usize = null,
     show_hidden: bool = false,
     summarize: bool = true,
+    count_links: bool = true,
 };
 
 fn formatSizeHuman(buf: *[32]u8, size: u64) []const u8 {
@@ -145,6 +170,8 @@ fn printHelp(writer: anytype) !void {
         \\  --max-depth <n>         Limit recursion depth
         \\  --show-hidden           Include dotfiles in output
         \\  --summarize             Show totals only (default for --no-tui)
+        \\  --no-count-links        Count each hard-linked inode once
+        \\  -l, --count-links       Count hard links per path (default)
         \\  --cache-ttl [seconds]   Trust cached stats within TTL (default 60s if no value)
         \\  --refresh-cache         Recompute and rewrite cache entries
         \\  --parallel              Enable parallel directory scanning
@@ -203,6 +230,10 @@ pub fn parseArgs(args: []const []const u8) !Config {
             }
         } else if (mem.eql(u8, arg, "--bench")) {
             config.bench = true;
+        } else if (mem.eql(u8, arg, "-l") or mem.eql(u8, arg, "--count-links")) {
+            config.count_links = true;
+        } else if (mem.eql(u8, arg, "--no-count-links")) {
+            config.count_links = false;
         } else if (mem.eql(u8, arg, "--no-tui")) {
             config.no_tui = true;
         } else if (mem.eql(u8, arg, "--format")) {
@@ -269,12 +300,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (config.bench) {
-        try runBenchmarks(io, allocator, config.cwd, config.cache_ttl_seconds);
+        try runBenchmarks(io, allocator, config.cwd, config.cache_ttl_seconds, config.count_links);
         return;
     }
     if (config.no_tui) {
         try runNoTui(io, allocator, config);
         return;
+    }
+    if (!config.count_links) {
+        std.debug.print("zdu: --no-count-links requires --no-tui\n", .{});
+        return error.InvalidArgument;
     }
 
     const model = try Model.initLoadingWithOptions(io, allocator, config.cwd, .{

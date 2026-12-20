@@ -1,5 +1,6 @@
 const std = @import("std");
 const fs = std.fs;
+const stat = @import("stat.zig");
 const mem = std.mem;
 
 const builtin = @import("builtin");
@@ -18,6 +19,7 @@ pub const Options = struct {
     max_entries: ?usize,
     parallel: bool,
     num_threads: usize,
+    count_links: bool = true,
 };
 
 pub const ScanResult = struct {
@@ -34,6 +36,7 @@ pub const ScanTotals = struct {
     total_dirs: u64 = 0,
     error_count: u64 = 0,
     entry_count: usize = 0,
+    tracker: ?*stat.FileTracker = null,
 };
 
 pub fn isGeneratedDirPath(path: []const u8) bool {
@@ -56,12 +59,17 @@ pub const cStatAt = @import("stat.zig").cStatAt;
 pub const fileSizeOnDiskAt = @import("stat.zig").fileSizeOnDiskAt;
 pub const fileSizeOnDiskWithLibcAt = @import("stat.zig").fileSizeOnDiskWithLibcAt;
 pub const fileSizeOnDiskFallbackAt = @import("stat.zig").fileSizeOnDiskFallbackAt;
+pub const fileInfoOnDiskAt = @import("stat.zig").fileInfoOnDiskAt;
+pub const FileKey = @import("stat.zig").FileKey;
+pub const FileIdentity = @import("stat.zig").FileIdentity;
+pub const FileTracker = @import("stat.zig").FileTracker;
 
 // Re-export walk helpers
 const walk = @import("walk.zig");
 pub const SizedKind = walk.SizedKind;
 pub const entryKindAndSize = walk.entryKindAndSize;
 pub const recordEntry = walk.recordEntry;
+pub const recordSizedEntry = walk.recordSizedEntry;
 pub const walkDirStreaming = walk.walkDirStreaming;
 pub const walkDirTotals = walk.walkDirTotals;
 
@@ -96,7 +104,9 @@ pub fn scanAndFormat(io: std.Io, allocator: mem.Allocator, opts: Options, writer
         return;
     }
 
-    var totals: ScanTotals = .{};
+    var tracker = stat.FileTracker.init(allocator, !opts.count_links);
+    defer tracker.deinit();
+    var totals: ScanTotals = .{ .tracker = if (opts.count_links) null else &tracker };
     var first_json_entry = true;
 
     switch (opts.format) {
@@ -160,12 +170,14 @@ pub fn scan(io: std.Io, allocator: mem.Allocator, opts: Options) !ScanResult {
     }
 
     const start = std.Io.Timestamp.now(io, .awake);
-    var totals: ScanTotals = .{};
+    var tracker = stat.FileTracker.init(allocator, !opts.count_links);
+    defer tracker.deinit();
+    var totals: ScanTotals = .{ .tracker = if (opts.count_links) null else &tracker };
 
     var dir = try std.Io.Dir.cwd().openDir(io, opts.path, .{ .iterate = true });
     defer dir.close(io);
 
-    if (opts.parallel and opts.num_threads != 1) {
+    if (opts.parallel and opts.num_threads != 1 and opts.count_links) {
         try scanParallel(allocator, io, opts, opts.path, dir, &totals);
     } else {
         var iter = dir.iterate();
@@ -210,7 +222,7 @@ fn scanParallel(
     while (iter.next(io) catch null) |entry| {
         const kind = entryKindAndSize(io, dir, entry.name, entry.kind, &totals.error_count) catch continue;
         if (kind.is_file) {
-            recordEntry(kind.size, false, true, totals);
+            try recordSizedEntry(kind, totals);
             totals.entry_count += 1;
         } else if (kind.is_dir) {
             recordEntry(0, true, false, totals);
@@ -328,6 +340,7 @@ test "Options defaults" {
     };
     try std.testing.expect(!opts.parallel);
     try std.testing.expectEqual(@as(usize, 1), opts.num_threads);
+    try std.testing.expect(opts.count_links);
 }
 
 test "Format enum values" {
@@ -551,4 +564,62 @@ test "scanAndFormat produces valid JSON" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"total_dirs\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"scan_time_ms\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"error_count\"") != null);
+}
+
+test "hard-linked files count per path by default and deduplicate on request" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    try tmp.dir.createDirPath(io, "first");
+    try tmp.dir.createDirPath(io, "second");
+    {
+        var file = try tmp.dir.createFile(io, "first/payload", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "hard link payload");
+    }
+    std.Io.Dir.hardLink(tmp.dir, "first/payload", tmp.dir, "first/alias", io, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.hardLink(tmp.dir, "first/payload", tmp.dir, "second/alias", io, .{}) catch return error.SkipZigTest;
+    const path = try fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..] });
+    defer allocator.free(path);
+
+    const counted = try scan(io, allocator, .{
+        .path = path,
+        .format = .json,
+        .summarize = true,
+        .show_hidden = true,
+        .max_depth = null,
+        .max_entries = null,
+        .parallel = false,
+        .num_threads = 1,
+    });
+    const deduplicated = try scan(io, allocator, .{
+        .path = path,
+        .format = .json,
+        .summarize = true,
+        .show_hidden = true,
+        .max_depth = null,
+        .max_entries = null,
+        .parallel = false,
+        .num_threads = 1,
+        .count_links = false,
+    });
+    try std.testing.expect(deduplicated.total_size > 0);
+    try std.testing.expectEqual(deduplicated.total_size * 3, counted.total_size);
+    try std.testing.expectEqual(@as(u64, 3), counted.total_files);
+    try std.testing.expectEqual(@as(u64, 3), deduplicated.total_files);
+}
+
+test "count-links defaults to true" {
+    const opts = Options{
+        .path = ".",
+        .format = .human,
+        .summarize = true,
+        .show_hidden = false,
+        .max_depth = null,
+        .max_entries = null,
+        .parallel = false,
+        .num_threads = 1,
+    };
+    try std.testing.expect(opts.count_links);
 }

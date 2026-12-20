@@ -113,6 +113,43 @@ jobs:
           "$bin" --version
           "$bin" --no-tui --summarize .
 
+      - name: Hard-link correctness and speed test
+        if: matrix.target == 'x86_64-linux-gnu'
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 perf-links.py \
+            --zdu zig-out/bin/zdu \
+            --files 1000 \
+            --runs 7 \
+            --max-slowdown 1.5 \
+            --json-report perf-links.json | tee perf-links.txt
+
+      - name: Publish benchmark summary
+        if: always() && matrix.target == 'x86_64-linux-gnu'
+        shell: bash
+        run: |
+          if [ -f perf-links.txt ]; then
+            {
+              echo '### Hard-link correctness and speed'
+              echo
+              echo '```text'
+              cat perf-links.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload performance report
+        if: always() && matrix.target == 'x86_64-linux-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zdu-perf-${{ github.sha }}
+          path: |
+            perf-links.json
+            perf-links.txt
+          if-no-files-found: ignore
+          retention-days: 90
+
       - name: Smoke test xattrs
         if: runner.os == 'macOS'
         shell: bash

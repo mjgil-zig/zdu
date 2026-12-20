@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--no-count-links` to count each hard-linked inode once across directories in fresh headless and library scans; `-l`/`--count-links` remains the default per-path accounting.
+- `perf-links.py` correctness and interleaved speed checks for hard-link accounting.
+
 ## [0.3.0] - 2026-12-18
 
 ### Fixed
